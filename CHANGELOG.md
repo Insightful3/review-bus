@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Two new rubrics. `privacy` checks work that handles personal data (a privacy notice, a records list, a process, a feature plan or a code change) against the GDPR by default: purpose and legal basis, minimisation, retention, special category and criminal data, processors, transfers outside the EEA, rights, a notice that matches practice and has every required item, breach notification, tracking consent. `legal` checks business texts that are not contracts (website and marketing copy, terms, offers, posts) for unintended commitments, claims that cannot be backed up, banned environmental claims, use of clients' names and others' work, consumer rights and their exceptions, and required information; binding terms are left to a contract review. A person signs off. Both carry a not-legal-advice notice.
+
 ## 0.4.0 (2026-11-27)
 
 Decisions that stay decided: a point you rejected or deferred does not come back as new, in the next round or the next review. From the launch post's reviews, where the same point came back in a second review.

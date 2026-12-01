@@ -9,7 +9,7 @@ In v0.1:
 - MCP server over stdio (HTTP later)
 - Artifacts: git changes (uncommitted, branch vs base, single commit), documents (Markdown, plain text, DOCX, PDF from a local path), and web pages (rendered and screenshotted, alone or together with a git change)
 - Reviewers (push mode, headless, read-only): Codex CLI, Claude Code CLI, generic command (for tests and custom reviewers)
-- Rubrics as Markdown files: `code`, `contract-b2b`, `proposal`, `webpage` first; then `client-email`, `linkedin-post`, `sop`, `plan`
+- Rubrics as Markdown files: `code`, `contract-b2b`, `proposal`, `webpage` first; then `client-email`, `linkedin-post`, `sop`, `plan`; then `privacy` (personal data, GDPR by default) and `legal` (business texts that are not contracts, sign-off required)
 - Lifecycle with rounds (max 3), author responses, human sign-off where policy requires it
 - Risk policy that computes which findings block
 - Storage under `.reviews/` (one folder per review, JSON state + `report.md`)

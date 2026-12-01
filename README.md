@@ -34,7 +34,7 @@ codex login
 
 A review takes about a minute; a large change or high effort takes several. Claude Code waits for it, shows the findings, fixes or answers each blocking one and resubmits until the review closes. Every review is kept in `~/.review-bus/reviews`, with a readable `report.md`.
 
-No config file is needed: without one, review-bus uses the settings in `review-bus.config.example.json` from the package. Copy it to `~/.review-bus/config.json` when you want to change reviewers, approvals or limits (see Configure). Other document rubrics: `contract-b2b`, `client-email`, `linkedin-post`, `plan`, `sop`; `rb rubrics` lists them all. The rest of this README covers other authors (Codex, the Claude desktop app, Antigravity), people as reviewers, the web inbox and writing your own rubrics.
+No config file is needed: without one, review-bus uses the settings in `review-bus.config.example.json` from the package. Copy it to `~/.review-bus/config.json` when you want to change reviewers, approvals or limits (see Configure). Other document rubrics: `contract-b2b`, `client-email`, `linkedin-post`, `plan`, `sop`, `privacy`, `legal`; `rb rubrics` lists them all. The rest of this README covers other authors (Codex, the Claude desktop app, Antigravity), people as reviewers, the web inbox and writing your own rubrics.
 
 ## What it reviews
 
@@ -334,7 +334,7 @@ More commands: `rb rubrics` lists every rubric you can name; `rb rubric-check <f
 
 ## Rubrics
 
-Rubrics are Markdown files in `rubrics/` (or any folder in `rubric_paths`). This repo ships `proposal`, `contract-b2b`, `webpage`, `code`, `client-email`, `linkedin-post`, `sop` and `plan`. Keep client-specific rubrics in a private folder and add it to `rubric_paths`.
+Rubrics are Markdown files in `rubrics/` (or any folder in `rubric_paths`). This repo ships `proposal`, `contract-b2b`, `webpage`, `code`, `client-email`, `linkedin-post`, `sop`, `plan`, `privacy` and `legal`. `privacy` checks anything that handles personal data (a privacy notice, a process, a feature plan, a code change) against the GDPR by default; `legal` checks business texts that are not contracts (website copy, terms, offers, posts) for promises, claims, rights and required information, and needs a person's sign-off. Everything you submit goes to the configured reviewers' vendors, so remove real personal data before a `privacy` review, or list the reviewers approved for it under `privacy` in `allowed_reviewers`. Keep client-specific rubrics in a private folder and add it to `rubric_paths`.
 
 A rubric has optional front matter and four sections:
 

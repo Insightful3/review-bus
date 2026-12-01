@@ -11,7 +11,7 @@ const DIR = path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)),
 const names = readdirSync(DIR).filter((f) => f.endsWith(".md")).map((f) => f.slice(0, -3));
 
 test("ships the rubrics the spec lists", () => {
-  for (const n of ["code", "contract-b2b", "proposal", "webpage", "client-email", "linkedin-post", "sop", "plan"]) assert.ok(names.includes(n), n);
+  for (const n of ["code", "contract-b2b", "proposal", "webpage", "client-email", "linkedin-post", "sop", "plan", "privacy", "legal"]) assert.ok(names.includes(n), n);
 });
 
 for (const name of names) {
@@ -26,3 +26,7 @@ for (const name of names) {
     }
   });
 }
+
+test("the built-in legal and contract rubrics require a person's sign-off", () => {
+  for (const name of ["legal", "contract-b2b"]) assert.equal(loadRubric(name, [DIR]).meta.require_signoff, true, name);
+});
