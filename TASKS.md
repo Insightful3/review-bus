@@ -99,6 +99,11 @@ From reviewing the launch post with the `linkedin-post` rubric (27 Nov 2026; rv_
 - [x] A new review knows nothing about an earlier one on the same document. The deferral point came back in the second review although the author had rejected it with a reason in the first. Let a submit name an earlier review, so its rejected findings and their reasons go to the reviewer as already decided (design: v0.4 below)
 - [x] `changes` in `review_respond` edits the copy review-bus keeps, not the author's file (by design: review-bus never writes to it). The author's file then lacks the change unless the author edits it too, which is easy to miss. Say so in the result ("sent as text; your file is unchanged"), and in the README
 
+From reviewing dependency updates (20 Dec 2026).
+
+- [x] Lock file changes in the prompt: packages updated, added and removed for `composer.lock`, `package-lock.json` and `npm-shrinkwrap.json`, a warning in the prompt and the result when nothing of a change was shown, and a dependency check in the `code` rubric. Reviewed in rv_01maa9cc5vte2w3zk37sjw9ktb and rv_01maa9s417stgq7f9xnsksqq5y (Codex and Antigravity)
+- [ ] Summaries for other lock formats (`yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`, ...), which only get a pointer to `change.patch`
+
 ## v0.4 design: decisions that stay decided (27 Nov 2026)
 
 Built 27 Nov 2026 (steps 1 to 11), unreleased. Differences from the draft: a repeat of an accepted finding is not softened (the fix did not hold), and only a repeat id the reviewers were never shown adds a note. The problem: an author rejects or defers a finding with a reason, and the same point comes back anyway.

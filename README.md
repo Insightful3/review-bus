@@ -234,7 +234,13 @@ A branch against its base, plus the rendered pages from a running dev server:
 }
 ```
 
-Git modes: `uncommitted` (working tree against HEAD, including new files), `base` (the commits on your branch since it left `base`; the default base is `origin/HEAD`, then `main`), `commit` (one commit, default HEAD), `all` (the whole project at HEAD, to review a codebase rather than a change). Lockfile and binary diffs are left out of the prompt; reviewers can still read those files. Start the dev server yourself before submitting pages; review-bus never runs your project's code.
+Git modes: `uncommitted` (working tree against HEAD, including new files), `base` (the commits on your branch since it left `base`; the default base is `origin/HEAD`, then `main`), `commit` (one commit, default HEAD), `all` (the whole project at HEAD, to review a codebase rather than a change). Lockfile and binary diffs are left out of the prompt; reviewers can still read those files, and the raw diff in `change.patch`.
+
+For `composer.lock`, `package-lock.json` and `npm-shrinkwrap.json` the prompt lists what changed instead: packages updated (old and new version), added and removed, with major version jumps, downgrades and packages whose source or checksum changed at the same version marked. Long lists are cut, marked entries last, and say how many entries are missing. Other lock formats, and files that cannot be read, get a pointer to `change.patch`. Mode `all` has nothing to compare with, so it has no list. If nothing of a change could be shown (only an image and a `yarn.lock`, say), the prompt and the result's notes say so, so an approval does not pass for a full review.
+
+Reviewers have no web access and cannot look up security advisories. Run `composer audit` or `npm audit` yourself and put the result in the intent.
+
+Start the dev server yourself before submitting pages; review-bus never runs your project's code.
 
 ### Waiting and timeouts
 

@@ -555,6 +555,12 @@ export class Engine {
       r.state = "in_review";
       r.history.push({ at: t, event: "round_started", detail: `round ${n}` });
       if (note) r.notes.push(note);
+      const hidden = snapshot.git?.only_left_out;
+      if (hidden?.length) {
+        r.notes.push(
+          `Round ${n}: NOT A FULL REVIEW unless a reviewer opened the files. The prompt showed nothing of this change: the diffs of all its files (${hidden.slice(0, 5).join(", ")}${hidden.length > 5 ? ` and ${hidden.length - 5} more` : ""}) were left out as lock or binary files, with no summary. An approval does not mean the change was read.`,
+        );
+      }
     };
     try {
       if (isNew) {

@@ -3,11 +3,12 @@
 import { spawnSync } from "node:child_process";
 import { Worker } from "node:worker_threads";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { expandHome } from "./config.js";
 import { envWithoutGit } from "./env.js";
+import { LOCKFILE, lockFormat, MAX_LOCK_BYTES, type LockChange, type LockContent } from "./lockfiles.js";
 
 export const GitSpec = z.object({
   repo: z.string().describe("Path to the git repository"),
@@ -42,6 +43,8 @@ export interface GitInfo {
   notes: string[];
   /** Submodule pointers after the change (path, commit), from git's own index or tree. */
   gitlinks?: { path: string; sha: string }[];
+  /** The changed files when the prompt shows nothing of the change: every diff left out, no lock file summary. */
+  only_left_out?: string[];
 }
 
 
@@ -140,6 +143,63 @@ function countLines(patch: string): { insertions: number; deletions: number } {
   return { insertions, deletions };
 }
 
+const TOO_LARGE = { other: "the file is too large" };
+
+/** A lock file of the base commit; null when the base has none at that path. */
+function lockBefore(root: string, baseSha: string, file: string): LockContent {
+  for (const e of git(root, ["--literal-pathspecs", "ls-tree", "-z", "-l", "--full-tree", baseSha, "--", file]).split("\0")) {
+    const [meta, name] = [e.slice(0, e.indexOf("\t")).split(/ +/), e.slice(e.indexOf("\t") + 1)];
+    if (name !== file) continue;
+    if (!/^100/.test(meta[0])) return { other: "it was not a regular file" };
+    return Number(meta[3]) > MAX_LOCK_BYTES ? TOO_LARGE : git(root, ["cat-file", "blob", meta[2]]);
+  }
+  return null;
+}
+
+/**
+ * The same file after the change, from the reviewers' copy. No symbolic link is followed, at the
+ * file or at any folder above it: it could lead out of the review folder.
+ */
+function lockAfter(treeAbs: string, file: string): LockContent {
+  let abs = treeAbs;
+  const parts = file.split("/");
+  for (const [i, part] of parts.entries()) {
+    abs = path.join(abs, part);
+    const st = lstatSync(abs, { throwIfNoEntry: false });
+    if (!st) return null;
+    if (i < parts.length - 1 ? !st.isDirectory() : !st.isFile()) return { other: "it is not a regular file" };
+    if (i === parts.length - 1 && st.size > MAX_LOCK_BYTES) return TOO_LARGE;
+  }
+  return readFileSync(abs, "utf8");
+}
+
+/** Every changed lock file, whole, before and after. names is git's -z --name-status output, plus untracked files. */
+function lockChanges(root: string, baseSha: string, treeAbs: string, names: string, untracked: string[]): LockChange[] {
+  const from = new Map<string, string>(); // path after the change -> path to compare it with
+  // Files that exist after the change. At a deleted path something else may stand, so it is not looked at.
+  const present = new Set(untracked);
+  const fields = names.split("\0");
+  for (let i = 0; i + 1 < fields.length; ) {
+    const status = fields[i++];
+    const old = fields[i++];
+    const now = /^[RC]/.test(status) ? fields[i++] : old;
+    const moved = now !== old && status.startsWith("R");
+    const comparable = moved && LOCKFILE.test(old) && lockFormat(old) === lockFormat(now);
+    if (LOCKFILE.test(now)) from.set(now, comparable ? old : now);
+    if (status !== "D") present.add(now);
+    // Renamed to something that is not the same kind of lock file: the old one is gone.
+    if (moved && LOCKFILE.test(old) && !(comparable && LOCKFILE.test(now))) from.set(old, old);
+  }
+  for (const f of untracked) if (LOCKFILE.test(f) && !from.has(f)) from.set(f, f);
+  return [...from].map(([now, old]) => ({
+    path: now,
+    ...(old !== now ? { old_path: old } : {}),
+    // Read when the summary gets to the file, so files past its limit are never loaded.
+    before: () => lockBefore(root, baseSha, old),
+    after: () => (present.has(now) ? lockAfter(treeAbs, now) : null),
+  }));
+}
+
 /**
  * Records the change as base SHA + patch and builds the reviewers' copy at r<n>/tree.
  * Returns the info, the patch text and a hash that identifies this exact change.
@@ -164,7 +224,7 @@ export function snapshotGitAsync(spec: GitSpec, reviewDir: string, round: number
   });
 }
 
-export function snapshotGit(spec: GitSpec, reviewDir: string, round: number): { info: GitInfo; patch: string; sha256: string } {
+export function snapshotGit(spec: GitSpec, reviewDir: string, round: number): { info: GitInfo; patch: string; sha256: string; locks: LockChange[] } {
   const repo = path.resolve(expandHome(spec.repo));
   const root = git(repo, ["rev-parse", "--show-toplevel"]).trim();
   refuseInfoAttributes(root);
@@ -176,6 +236,7 @@ export function snapshotGit(spec: GitSpec, reviewDir: string, round: number): { 
   let baseSha: string;
   let patch: Buffer;
   let files: ChangedFile[];
+  let untracked: string[] = [];
   let afterRef: string | null = headSha; // the tree after the change; null: the index (uncommitted)
 
   if (spec.mode === "uncommitted") {
@@ -185,7 +246,7 @@ export function snapshotGit(spec: GitSpec, reviewDir: string, round: number): { 
     patch = gitBuf(root, [...PATCH, "HEAD"]);
     files = parseNameStatus(git(root, ["diff", "--name-status", "--no-color", "--no-relative", "HEAD"]));
     // Untracked files, as "new file" patches, without touching the index.
-    const untracked = git(root, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean);
+    untracked = git(root, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean);
     for (const f of untracked) {
       patch = Buffer.concat([patch, gitBuf(root, [...PATCH, "--no-index", "--", "/dev/null", f], { okCodes: [0, 1] })]);
       files.push({ path: f, status: "A" });
@@ -255,6 +316,12 @@ export function snapshotGit(spec: GitSpec, reviewDir: string, round: number): { 
   });
   if (apply.status !== 0) throw new Error(`Could not apply the change to the base copy: ${apply.stderr.toString().trim()}`);
 
+  // Mode all shows every file as new, so there is nothing to compare a lock file with.
+  const locks =
+    spec.mode === "all"
+      ? []
+      : lockChanges(root, baseSha, treeAbs, git(root, ["diff", "--name-status", "-z", "-M", "--no-color", "--no-ext-diff", "--no-relative", baseSha, ...(afterRef ? [afterRef] : [])]), untracked);
+
   const sha256 = createHash("sha256").update(baseSha).update(patch).digest("hex");
   // Decoded only for the prompt and counts; the stored patch and the tree keep the exact bytes.
   const text = patch.toString("utf8");
@@ -262,5 +329,6 @@ export function snapshotGit(spec: GitSpec, reviewDir: string, round: number): { 
     info: { repo_root: root, mode: spec.mode, base_ref: baseRef, base_sha: baseSha, head_sha: headSha, branch, patch_file: patchFile, tree_dir: treeDir, files, ...countLines(text), notes, gitlinks },
     patch: text,
     sha256,
+    locks,
   };
 }

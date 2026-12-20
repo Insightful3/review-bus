@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+Dependency updates can be reviewed. Until now a change that only touched a lock file reached reviewers as one "left out" note, and could come back approved without anyone seeing it.
+
+- For `composer.lock`, `package-lock.json` and `npm-shrinkwrap.json`, the prompt lists the packages updated (old and new version), added and removed, compared from the whole file before and after. Major version jumps, downgrades and packages whose source or checksum changed at the same version are marked. Long lists are cut, with marked entries kept first and the number cut stated. Parts of an address that may be a credential are not printed. Not in mode `all`, where every file is new.
+- Other lock file formats, and files that cannot be read, are named as not summarised, with a pointer to `change.patch`.
+- When a change has only left-out files and no summary, the prompt says that nothing of it is shown, and the result's notes say that an approval is not a full review.
+- `code` rubric: a check for dependencies (breaking changes the code relies on, unexplained new packages, downgrades, a changed source for the same version, a manifest and lock file that disagree). Reviewers have no web access, so put the result of `composer audit` or `npm audit` in the intent.
+- Fixed: a carriage return inside a changed line could pass for the start of a lock file's diff and hide the lines after it from the prompt. Lock files in folders with unusual names (non-ASCII) no longer put their raw diff in the prompt.
+
 ## 0.4.1 (2026-12-01)
 
 - Two new rubrics. `privacy` checks work that handles personal data (a privacy notice, a records list, a process, a feature plan or a code change) against the GDPR by default: purpose and legal basis, minimisation, retention, special category and criminal data, processors, transfers outside the EEA, rights, a notice that matches practice and has every required item, breach notification, tracking consent. `legal` checks business texts that are not contracts (website and marketing copy, terms, offers, posts) for unintended commitments, claims that cannot be backed up, banned environmental claims, use of clients' names and others' work, consumer rights and their exceptions, and required information; binding terms are left to a contract review. A person signs off. Both carry a not-legal-advice notice.

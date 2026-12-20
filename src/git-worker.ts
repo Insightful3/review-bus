@@ -8,8 +8,10 @@ import { NoChangesError, snapshotGit, type GitSpec } from "./git.js";
 
 const { spec, reviewDir, round } = workerData as { spec: GitSpec; reviewDir: string; round: number };
 try {
-  const { info, patch, sha256 } = snapshotGit(spec, reviewDir, round);
-  writeFileSync(path.join(reviewDir, `r${round}`, "change.md"), changeMarkdown(info, patch));
+  const { info, patch, sha256, locks } = snapshotGit(spec, reviewDir, round);
+  const change = changeMarkdown(info, patch, locks);
+  writeFileSync(path.join(reviewDir, `r${round}`, "change.md"), change.text);
+  if (change.only_left_out) info.only_left_out = change.only_left_out;
   parentPort!.postMessage({ ok: true, result: { info, sha256 } });
 } catch (err) {
   parentPort!.postMessage({ ok: false, noChanges: err instanceof NoChangesError, message: err instanceof Error ? err.message : String(err) });

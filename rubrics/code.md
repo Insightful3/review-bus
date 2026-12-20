@@ -15,6 +15,7 @@ Check a code change before it is merged or released: it does what the author int
 - Data: migrations that can lose or corrupt data, missing transactions, writes that are not idempotent where retries happen.
 - Errors: failures that are swallowed, error paths that leave state half written, missing timeouts on network calls.
 - Tests: changed behaviour has a test that would fail without the change. Name the missing test.
+- Dependencies: for packages added, removed or updated: breaking changes that code in tree/ relies on, new packages the intent does not explain, downgrades, a changed source for the same version, and a manifest and lock file that disagree.
 - Resource use: obvious performance traps on hot paths (queries in loops, unbounded memory, missing pagination).
 
 ## Out of scope

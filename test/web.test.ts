@@ -2,7 +2,7 @@
 // Builds a throwaway git repo with a tiny fictional site and serves it over HTTP.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -323,6 +323,139 @@ test("mode all reviews the whole project at HEAD; lockfile and binary diffs stay
   assert.match(change, /lockfile and binary diffs left out of this prompt \(the files are in tree\/\): (logo\.png, package-lock\.json|package-lock\.json, logo\.png)/);
   assert.doesNotMatch(change, /xxxxxxxxxx/);
   assert.match(change, /diff --git a\/index\.html b\/index\.html/);
+  // Every file is new in mode all: nothing to compare the lock file with, so there is no summary.
+  assert.doesNotMatch(change, /Lock file changes|NOTHING OF THIS CHANGE/);
+  assert.doesNotMatch(json.notes.join(" "), /NOT A FULL REVIEW/);
+});
+
+/** A made-up composer.lock with one package per line, so a small diff hunk does not name its package. */
+const composerLock = (versions: Record<string, string>) =>
+  JSON.stringify({ packages: Object.entries(versions).map(([name, version]) => ({ name, description: "x", keywords: ["a", "b", "c", "d", "e"], version, source: { url: `https://git.example/${name}.git`, reference: `ref-${version}` } })) }, null, 4) + "\n";
+
+test("a change that only touches composer.lock: the prompt lists the packages in modes uncommitted, commit and base", async () => {
+  const repo = newRepo("site-lock");
+  writeFileSync(path.join(repo, "composer.lock"), composerLock({ "acme/http": "1.4.0", "acme/log": "3.2.0" }));
+  sh(repo, "add", ".");
+  sh(repo, "commit", "-q", "-m", "lock");
+  sh(repo, "checkout", "-q", "-b", "feature");
+  writeFileSync(path.join(repo, "composer.lock"), composerLock({ "acme/http": "2.0.0", "acme/log": "3.1.0", "acme/new": "1.0.0" }));
+
+  for (const mode of ["uncommitted", "commit", "base"]) {
+    if (mode === "commit") sh(repo, "commit", "-q", "-am", "update");
+    const { json, text } = await call("review_submit", { artifact: { git: { repo, mode, base: mode === "base" ? "main" : undefined } }, rubric: "code", intent: "x", wait_seconds: 30 });
+    assert.ok(json, `${mode}: ${text}`);
+    const prompt = readFileSync(path.join(reviewDir(json.review_id), "r1/prompt.md"), "utf8");
+    assert.match(prompt, /- composer\.lock: 0 same version, changed source or checksum, 2 updated, 1 added, 0 removed/, mode);
+    assert.match(prompt, /- acme\/http 1\.4\.0 -> 2\.0\.0 \[MAJOR\]/);
+    assert.match(prompt, /- acme\/log 3\.2\.0 -> 3\.1\.0 \[DOWNGRADE\]/);
+    assert.match(prompt, /- acme\/new 1\.0\.0 \[NEW PACKAGE\]/);
+    assert.match(prompt, /their diffs in change\.patch next to it\): composer\.lock/);
+    assert.doesNotMatch(prompt, /NOTHING OF THIS CHANGE|"version":|diff --git/);
+    assert.equal(json.state, "approved");
+    assert.deepEqual(json.notes.filter((n: string) => /NOT A FULL REVIEW/.test(n)), []);
+  }
+});
+
+test("lock files that are untracked, deleted, renamed, nested under an unusual name, or a symbolic link", async () => {
+  const repo = newRepo("site-lock-moves");
+  for (const d of ["gone", "from", "kon\u010dno", "link", "folder", "kept", ":(top)"]) mkdirSync(path.join(repo, d));
+  const big = { "acme/a": "1.0.0", "acme/b": "1.0.0", "acme/c": "1.0.0", "acme/d": "1.0.0" };
+  for (const d of ["gone", "from", "kon\u010dno", "link", "folder", "kept", ":(top)"]) writeFileSync(path.join(repo, d, "composer.lock"), composerLock({ ...big, [`acme/${d.replace(/\W/g, "")}`]: "1.0.0" }));
+  sh(repo, "add", ".");
+  sh(repo, "commit", "-q", "-m", "locks");
+  sh(repo, "rm", "-q", "gone/composer.lock");
+  mkdirSync(path.join(repo, "to"));
+  sh(repo, "mv", "from/composer.lock", "to/composer.lock");
+  writeFileSync(path.join(repo, "to", "composer.lock"), composerLock({ ...big, "acme/from": "1.0.1" }));
+  writeFileSync(path.join(repo, "kon\u010dno", "composer.lock"), composerLock({ ...big, "acme/konno": "1.0.2" }));
+  const outside = path.join(tmp, "outside.lock");
+  writeFileSync(outside, composerLock({ "private/package": "1.0.0" }));
+  rmSync(path.join(repo, "link", "composer.lock"));
+  symlinkSync(outside, path.join(repo, "link", "composer.lock"));
+  mkdirSync(path.join(repo, "fresh"));
+  writeFileSync(path.join(repo, "fresh", "composer.lock"), composerLock({ "acme/fresh": "1.0.0" }));
+
+  // A folder replaced by a link to another project with a lock file of its own.
+  const other = path.join(tmp, "other-project");
+  mkdirSync(other);
+  writeFileSync(path.join(other, "composer.lock"), composerLock({ "private/project": "1.0.0" }));
+  rmSync(path.join(repo, "folder"), { recursive: true });
+  symlinkSync(other, path.join(repo, "folder"));
+  // A folder name that git could take for pathspec magic.
+  writeFileSync(path.join(repo, ":(top)", "composer.lock"), composerLock({ ...big, "acme/top": "1.0.3" }));
+  // Renamed away, with a new file at the old path that is not added to git yet.
+  mkdirSync(path.join(repo, "from"), { recursive: true });
+  writeFileSync(path.join(repo, "from", "composer.lock"), composerLock({ "acme/replacement": "1.0.0" }));
+  // Removed from git only: the file is still there and is compared.
+  sh(repo, "rm", "-q", "--cached", "kept/composer.lock");
+
+  const { json, text } = await call("review_submit", { artifact: { git: { repo, mode: "uncommitted" } }, rubric: "code", intent: "x", wait_seconds: 30 });
+  assert.ok(json, text);
+  const change = readFileSync(path.join(reviewDir(json.review_id), "r1/change.md"), "utf8");
+  assert.match(change, /- folder\/composer\.lock \(deleted file\): .*5 removed/);
+  assert.match(change, /- kept\/composer\.lock: the content is unchanged/);
+  assert.doesNotMatch(change, /private\/project/);
+  assert.match(change, /- gone\/composer\.lock \(deleted file\): .*5 removed/);
+  assert.match(change, /- :\(top\)\/composer\.lock: .*1 updated, 0 added, 0 removed/);
+  assert.match(change, /- from\/composer\.lock: .*1 added, 5 removed/);
+  assert.match(change, /acme\/replacement 1\.0\.0 \[NEW PACKAGE\]/);
+  assert.match(change, /- to\/composer\.lock \(renamed from from\/composer\.lock\): .*1 updated, 0 added, 0 removed/);
+  assert.match(change, /- kon\u010dno\/composer\.lock: .*1 updated/);
+  assert.match(change, /- fresh\/composer\.lock \(new file\): .*1 added/);
+  assert.match(change, /- link\/composer\.lock: changes NOT summarised \(it is not a regular file\)/);
+  assert.doesNotMatch(change, /private\/package|"version":/);
+});
+
+test("a change of only left-out files without a summary says so in the prompt and in the result", async () => {
+  const repo = newRepo("site-hidden");
+  writeFileSync(path.join(repo, "yarn.lock"), "left@1:\n  version 1.0.0\n");
+  sh(repo, "add", ".");
+  sh(repo, "commit", "-q", "-m", "lock");
+  writeFileSync(path.join(repo, "yarn.lock"), "left@1:\n  version 1.0.1\n");
+  writeFileSync(path.join(repo, "logo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2, 3, 0, 255]));
+  const submit = () => call("review_submit", { artifact: { git: { repo, mode: "uncommitted" } }, rubric: "code", intent: "x", wait_seconds: 30 });
+
+  const hidden = await submit();
+  assert.ok(hidden.json, hidden.text);
+  const prompt = readFileSync(path.join(reviewDir(hidden.json.review_id), "r1/prompt.md"), "utf8");
+  assert.match(prompt, /NOTHING OF THIS CHANGE IS SHOWN HERE/);
+  assert.match(prompt, /- yarn\.lock: changes NOT summarised \(this format is not supported\)\. Read them in change\.patch/);
+  assert.equal(hidden.json.state, "approved");
+  const note = /Round 1: NOT A FULL REVIEW unless a reviewer opened the files\..*\(yarn\.lock, logo\.png\)/;
+  assert.match(hidden.json.notes.join("\n"), note); // the JSON
+  assert.match(hidden.text, note); // the Markdown
+  assert.match(readFileSync(path.join(reviewDir(hidden.json.review_id), "report.md"), "utf8"), note);
+
+  // A lock file where something other than a package version changed: that is not shown either.
+  const meta = newRepo("site-hidden-meta");
+  const lock = composerLock({ "acme/http": "1.4.0" });
+  writeFileSync(path.join(meta, "composer.lock"), lock);
+  sh(meta, "add", ".");
+  sh(meta, "commit", "-q", "-m", "lock");
+  writeFileSync(path.join(meta, "composer.lock"), lock.replace('"description": "x"', '"description": "x", "autoload": { "files": ["boot.php"] }'));
+  const metadata = await call("review_submit", { artifact: { git: { repo: meta, mode: "uncommitted" } }, rubric: "code", intent: "x", wait_seconds: 30 });
+  assert.match(metadata.json.notes.join("\n"), /NOT A FULL REVIEW.*\(composer\.lock\)/);
+  assert.match(readFileSync(path.join(reviewDir(metadata.json.review_id), "r1/prompt.md"), "utf8"), /NOTHING OF THIS CHANGE IS SHOWN HERE[\s\S]*something else in the file changed, which is NOT shown here/);
+
+  // Only the file mode of one lock file changed, next to a format without a summary: nothing is shown.
+  const modes = newRepo("site-hidden-mode");
+  writeFileSync(path.join(modes, "composer.lock"), lock);
+  writeFileSync(path.join(modes, "yarn.lock"), "a\n");
+  sh(modes, "add", ".");
+  sh(modes, "commit", "-q", "-m", "lock");
+  chmodSync(path.join(modes, "composer.lock"), 0o755);
+  writeFileSync(path.join(modes, "yarn.lock"), "b\n");
+  const mode = await call("review_submit", { artifact: { git: { repo: modes, mode: "uncommitted" } }, rubric: "code", intent: "x", wait_seconds: 30 });
+  assert.match(mode.json.notes.join("\n"), /NOT A FULL REVIEW.*\(composer\.lock, yarn\.lock\)/);
+  assert.match(readFileSync(path.join(reviewDir(mode.json.review_id), "r1/prompt.md"), "utf8"), /NOTHING OF THIS CHANGE IS SHOWN HERE/);
+
+  // One ordinary file in the change: something is shown, the rest is still named as left out.
+  writeFileSync(path.join(repo, "about.html"), "edited\n");
+  const shown = await submit();
+  assert.doesNotMatch(shown.json.notes.join("\n"), /NOT A FULL REVIEW/);
+  const partly = readFileSync(path.join(reviewDir(shown.json.review_id), "r1/prompt.md"), "utf8");
+  assert.doesNotMatch(partly, /NOTHING OF THIS CHANGE/);
+  assert.match(partly, /left out of this prompt .*: yarn\.lock, logo\.png/);
 });
 
 test("an infinite-scroll page cannot hang the capture", { skip: !hasChrome && "Google Chrome not installed" }, async (t) => {
