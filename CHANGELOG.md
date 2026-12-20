@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.5.1 (2026-12-20)
 
 - The Codex reviewer works on Linux when Codex is installed in the home folder (npm under nvm, for example). Codex's sandbox on Linux starts Codex's own program again, and the read-only profile had closed it along with the rest of the home folder, so every reviewer command failed. The profile now also allows reading the folder of Codex's program, found from the reviewer's command (for npm, the platform package's `vendor/<target>` folder), and nothing else of the home folder. A native Codex program opens its folder only when that folder holds nothing but the files of Codex's release bundle. A reviewer that still fails says in its error why the folder could not be found.
 - Codex reviewers run the absolute path of the program review-bus looked up, never a bare name that a relative PATH entry (such as `.`) could resolve inside the work under review. A Codex command that is only found that way is now an error: give its full path. Codex also gets a PATH without relative folders, so its npm wrapper cannot start a `node` from the work under review.
+- A reviewer command in the config given as a relative path (`tools/codex`, `./codex`) is resolved against the config file's folder for every reviewer type, as the README says. Before, only `command` reviewers were, and others were looked up from the folder review-bus was started in. A bare name (`codex`) is still found on PATH.
 - `npm run check:isolation` fails when the config cannot be read, and checks each Codex command the config's reviewers use, with the same profile, shows the folder it allows, checks that the package around it stays closed, and says plainly when the review folder itself cannot be read.
 
 ## 0.5.0 (2026-12-20)
