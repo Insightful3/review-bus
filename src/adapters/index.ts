@@ -6,6 +6,7 @@ import type { AdapterConfig } from "../config.js";
 import { ReviewerOutput, reviewerOutputJsonSchema } from "../spec/reviewer-output.js";
 import { describeFailure, runProcess } from "./run.js";
 import { envWithoutGit } from "../env.js";
+import { absolutePath, CODEX_BASE_FILESYSTEM, codexReadProfile, locate } from "./codex-path.js";
 
 export interface ReviewJob {
   reviewerName: string;
@@ -91,9 +92,10 @@ async function runCodex(cfg: AdapterConfig, job: ReviewJob): Promise<RawResult> 
   const schemaFile = path.join(job.outDir, `${job.reviewerName}.schema.json`);
   const outFile = path.join(job.outDir, `${job.reviewerName}.out.json`);
   writeFileSync(schemaFile, JSON.stringify(job.schema ?? reviewerOutputJsonSchema(), null, 2));
+  const isolation = codexIsolation(cfg.command);
   const args = [
     "exec",
-    ...codexIsolation(),
+    ...isolation.args,
     "--color",
     "never",
     "--cd",
@@ -108,14 +110,15 @@ async function runCodex(cfg: AdapterConfig, job: ReviewJob): Promise<RawResult> 
     ...cfg.args,
     "-", // read prompt from stdin
   ];
-  const r = await runProcess(cfg.command, args, {
+  const r = await runProcess(isolation.command, args, {
     cwd: job.cwd,
     stdin: job.prompt,
     timeoutMs: cfg.timeout_seconds * 1000,
+    env: isolation.env,
     signal: job.signal,
   });
   writeFileSync(path.join(job.outDir, `${job.reviewerName}.log.txt`), `${r.stdout}\n--- stderr ---\n${r.stderr}`);
-  if (r.code !== 0 || r.timedOut) throw new Error(describeFailure("codex exec", r));
+  if (r.code !== 0 || r.timedOut) throw new Error(describeFailure("codex exec", r) + isolation.hint);
   return {
     json: parseJson(readFileSync(outFile, "utf8"), "codex exec"),
     ...codexReported(`${r.stderr}\n${r.stdout}`),
@@ -139,16 +142,28 @@ function codexReported(log: string): { reportedModel: string | null; reportedEff
   };
 }
 
-/** Flags that keep a Codex reviewer read-only, read-restricted and isolated from the user's setup. */
-function codexIsolation(): string[] {
-  return [
+/**
+ * Flags that keep a Codex reviewer read-only, read-restricted and isolated from the user's setup,
+ * and a hint for its error message when the profile could not include Codex's own program (Linux).
+ */
+function codexIsolation(configured: string): { command: string; env: NodeJS.ProcessEnv; args: string[]; hint: string } {
+  // The program that is checked is the program that runs: spawn would look a bare name up in the
+  // reviewer's working folder for a relative PATH entry, and that folder holds the work under review.
+  const command = locate(configured, process.env.PATH ?? "");
+  if (!command) throw new Error(`"${configured}" was not found as an executable file in an absolute PATH folder. Give the Codex reviewer's command as a full path in the config.`);
+  const read = codexReadProfile(command);
+  const hint = read.problem
+    ? ` On Linux the sandbox starts Codex's own program again, and review-bus could not find it to allow reading it (${read.problem}). Run npm run check:isolation in the review-bus folder for details.`
+    : "";
+  const args = [
     // Read-only AND read-restricted: a permission profile instead of --sandbox read-only (the two do
     // not combine). Codex's shell may read the round folder (its --cd, the workspace root) and the
     // platform paths common tools need; everything else is denied, including the rest of the home
     // folder, other reviews, Codex's own auth.json and the temp folders. Nothing is writable.
     // Checked on codex-cli 0.172.0 with canary files (permission profiles are beta in Codex).
+    // On Linux the profile also opens Codex's own program folder for reading (codex-path.ts).
     "-c",
-    CODEX_READ_PROFILE,
+    read.profile,
     "-c",
     'default_permissions="review-bus"',
     "--skip-git-repo-check",
@@ -162,6 +177,9 @@ function codexIsolation(): string[] {
     "-c",
     'web_search="disabled"',
   ];
+  // npm's wrapper starts with #!/usr/bin/env node: a relative PATH entry would let a program called
+  // node in the work under review start before the sandbox does. Codex gets absolute folders only.
+  return { command, env: { PATH: absolutePath(process.env.PATH ?? "") }, args, hint };
 }
 
 /** Git with the user's and system config ignored, for the scratch repo codex-review works in. */
@@ -355,10 +373,11 @@ async function runCodexReview(cfg: AdapterConfig, job: ReviewJob): Promise<RawRe
   }
   const outFile = path.join(job.outDir, `${job.reviewerName}.native.md`);
 
-  const args = ["exec", "review", "--uncommitted", ...codexIsolation(), "--output-last-message", outFile, ...codexModelArgs(job), ...cfg.args];
-  const r = await runProcess(cfg.command, args, { cwd: native, stdin: "", timeoutMs: Math.max(1000, deadline - Date.now()), signal: job.signal });
+  const isolation = codexIsolation(cfg.command);
+  const args = ["exec", "review", "--uncommitted", ...isolation.args, "--output-last-message", outFile, ...codexModelArgs(job), ...cfg.args];
+  const r = await runProcess(isolation.command, args, { cwd: native, env: isolation.env, stdin: "", timeoutMs: Math.max(1000, deadline - Date.now()), signal: job.signal });
   writeFileSync(path.join(job.outDir, `${job.reviewerName}.log.txt`), `${r.stdout}\n--- stderr ---\n${r.stderr}`);
-  if (r.code !== 0 || r.timedOut) throw new Error(describeFailure("codex exec review", r));
+  if (r.code !== 0 || r.timedOut) throw new Error(describeFailure("codex exec review", r) + isolation.hint);
   const text = readFileSync(outFile, "utf8").trim();
   if (!text) throw new Error("codex exec review returned no review text");
   const left = Math.floor((deadline - Date.now()) / 1000);
@@ -515,9 +534,12 @@ function runRaw(cfg: AdapterConfig, job: ReviewJob): Promise<RawResult> {
 }
 
 /** Runs a reviewer and validates its answer against the reviewer output schema. */
-/** The Codex permission profile for reviewers: read the round folder only, write nothing. */
-export const CODEX_READ_PROFILE =
-  'permissions.review-bus.filesystem={":root"="deny", ":minimal"="read", ":slash_tmp"="deny", ":tmpdir"="deny", ":workspace_roots"={"."="read"}}';
+/**
+ * The Codex permission profile for reviewers on macOS: read the round folder only, write nothing.
+ * On Linux, codexReadProfile also opens Codex's own program folder.
+ */
+export const CODEX_READ_PROFILE = `permissions.review-bus.filesystem={${CODEX_BASE_FILESYSTEM}}`;
+export { absolutePath, codexProgramFolder, codexReadProfile, locate, type CodexProfile, type Platform } from "./codex-path.js";
 
 export async function runAdapter(cfg: AdapterConfig, job: ReviewJob): Promise<AdapterResult> {
   const r = await runRaw(cfg, job);

@@ -159,10 +159,10 @@ export function loadConfig(file: string | null = findConfigFile()): Config {
   const adapters: Record<string, AdapterConfig> = {};
   for (const [name, a] of Object.entries(parsed.adapters)) {
     checkEffort(a.type, a.effort, name);
-    if (a.type === "command") {
-      if (isRel(a.command)) a.command = resolve(a.command);
-      a.args = a.args.map((x) => (isRel(x) ? resolve(x) : x));
-    }
+    // Every reviewer command: a relative path (tools/codex, ./codex, ~/bin/codex) is resolved here and
+    // never looked up from wherever review-bus was started. A bare name stays a PATH lookup.
+    if (a.type !== "pull" && a.command && (isRel(a.command) || (!path.isAbsolute(a.command) && a.command.includes("/")))) a.command = resolve(a.command);
+    if (a.type === "command") a.args = a.args.map((x) => (isRel(x) ? resolve(x) : x));
     if (a.type !== "pull" && !a.command) throw new Error(`Adapter "${name}" needs a command.`);
     adapters[name] = { ...a, vendor: a.vendor ?? DEFAULT_VENDOR[a.type], timeout_seconds: a.timeout_seconds ?? (a.type === "pull" ? 3 * 86400 : 600) };
   }
