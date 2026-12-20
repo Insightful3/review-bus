@@ -12,6 +12,8 @@ try {
   const change = changeMarkdown(info, patch, locks);
   writeFileSync(path.join(reviewDir, `r${round}`, "change.md"), change.text);
   if (change.only_left_out) info.only_left_out = change.only_left_out;
+  info.coverage = change.coverage;
+  info.locks = change.locks;
   parentPort!.postMessage({ ok: true, result: { info, sha256 } });
 } catch (err) {
   parentPort!.postMessage({ ok: false, noChanges: err instanceof NoChangesError, message: err instanceof Error ? err.message : String(err) });

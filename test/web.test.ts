@@ -240,6 +240,68 @@ test("base mode reviews the branch's commits against main", async () => {
   assert.match(readFileSync(path.join(reviewDir(json.review_id), "r1/tree/about.html"), "utf8"), /Fictional/);
 });
 
+test("v0.6 step 0: the reviewed commit, the remote, renames, submodules, left-out and cut files, lock records", async () => {
+  const repo = newRepo("site-step0");
+  mkdirSync(path.join(repo, ".github", "workflows"), { recursive: true });
+  writeFileSync(path.join(repo, ".github", "workflows", "ci\u0161.yml"), "on: push\n");
+  writeFileSync(path.join(repo, "composer.lock"), composerLock({ "acme/http": "1.4.0" }));
+  sh(repo, "add", ".");
+  sh(repo, "commit", "-q", "-m", "base");
+  sh(repo, "remote", "add", "origin", "https://someone:s3cret-token@git.example/northwind/site.git");
+  sh(repo, "checkout", "-q", "-b", "feature");
+  // A workflow moved out of .github (a rename with a non-ASCII name), a submodule pointer, a binary,
+  // a lock file downgrade, a file with a line break in its name, and a diff past the prompt limit.
+  mkdirSync(path.join(repo, "moved"));
+  sh(repo, "mv", ".github/workflows/ci\u0161.yml", "moved/ci\u0161.yml");
+  sh(repo, "update-index", "--add", "--cacheinfo", `160000,${sh(repo, "rev-parse", "HEAD").trim()},vendor/sub`);
+  writeFileSync(path.join(repo, "logo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1, 2, 3, 0, 255]));
+  writeFileSync(path.join(repo, "composer.lock"), composerLock({ "acme/http": "1.3.0" }));
+  writeFileSync(path.join(repo, "odd\nname.txt"), "x\n");
+  writeFileSync(path.join(repo, "big.txt"), "line\n".repeat(40_000));
+  sh(repo, "add", "logo.png", "composer.lock", "odd\nname.txt", "big.txt");
+  sh(repo, "commit", "-q", "-m", "the change");
+  const reviewed = sh(repo, "rev-parse", "HEAD").trim();
+  // Another commit on top: mode commit must record the reviewed commit, not HEAD.
+  writeFileSync(path.join(repo, "later.txt"), "later\n");
+  sh(repo, "add", "later.txt");
+  sh(repo, "commit", "-q", "-m", "later");
+
+  const { json, text } = await call("review_submit", { artifact: { git: { repo, mode: "commit", commit: reviewed } }, rubric: "code", intent: "x", wait_seconds: 30 });
+  assert.ok(json, text);
+  const g = snapshotOf(json.review_id).git;
+  assert.equal(g.head_sha, reviewed);
+  assert.equal(g.remote_url, "https://git.example/northwind/site.git");
+  const byPath = new Map(g.files.map((f: { path: string }) => [f.path, f]));
+  assert.deepEqual(byPath.get("moved/ci\u0161.yml"), { status: "R100", path: "moved/ci\u0161.yml", old_path: ".github/workflows/ci\u0161.yml" });
+  assert.deepEqual(byPath.get("vendor/sub"), { status: "A", path: "vendor/sub", submodule: true });
+  assert.ok(byPath.has("odd\nname.txt"));
+  assert.deepEqual(
+    g.coverage.left_out.sort((a: { path: string }, b: { path: string }) => a.path.localeCompare(b.path)),
+    [{ path: "composer.lock", reason: "lockfile" }, { path: "logo.png", reason: "binary" }],
+  );
+  assert.ok(g.coverage.cut.includes("big.txt"), JSON.stringify(g.coverage.cut));
+  assert.deepEqual(g.locks.map((l: { path: string; status: string; complete: boolean; marks: { downgrade: number } }) => [l.path, l.status, l.complete, l.marks.downgrade]), [["composer.lock", "summarised", true, 1]]);
+  // change.md shows the rename, the submodule, and the odd name quoted on one line.
+  const change = readFileSync(path.join(reviewDir(json.review_id), "r1/change.md"), "utf8");
+  assert.match(change, /- R100 \.github\/workflows\/ci\u0161\.yml -> moved\/ci\u0161\.yml/);
+  assert.match(change, /- A vendor\/sub \(submodule: the code it points to is not in this change\)/);
+  assert.match(change, /- A "odd\\nname\.txt"/);
+  assert.doesNotMatch(change, /s3cret/);
+  assert.doesNotMatch(readFileSync(path.join(reviewDir(json.review_id), "review.json"), "utf8"), /s3cret/);
+
+  // A user's setting that hides submodule changes does not hide them from the review.
+  sh(repo, "config", "diff.ignoreSubmodules", "all");
+  sh(repo, "config", "diff.submodule", "log");
+  sh(repo, "update-index", "--cacheinfo", `160000,${reviewed},vendor/sub`);
+  writeFileSync(path.join(repo, "README.md"), "readme\n");
+  sh(repo, "add", "README.md");
+  sh(repo, "commit", "-q", "-m", "move the submodule");
+  const hidden = await call("review_submit", { artifact: { git: { repo, mode: "commit" } }, rubric: "code", intent: "x", wait_seconds: 30 });
+  assert.ok(hidden.json, hidden.text);
+  const h = snapshotOf(hidden.json.review_id).git;
+  assert.deepEqual(h.files.find((f: { path: string }) => f.path === "vendor/sub"), { status: "M", path: "vendor/sub", submodule: true });
+});
+
 test("commit mode, no-change and bad inputs", async () => {
   const repo = newRepo("site-commit");
   makeChange(repo);
@@ -432,10 +494,10 @@ test("a change of only left-out files without a summary says so in the prompt an
   writeFileSync(path.join(meta, "composer.lock"), lock);
   sh(meta, "add", ".");
   sh(meta, "commit", "-q", "-m", "lock");
-  writeFileSync(path.join(meta, "composer.lock"), lock.replace('"description": "x"', '"description": "x", "autoload": { "files": ["boot.php"] }'));
+  writeFileSync(path.join(meta, "composer.lock"), lock.replace('"description": "x"', '"description": "x", "autoload": { "psr-4": { "Acme\\\\": "src/" } }'));
   const metadata = await call("review_submit", { artifact: { git: { repo: meta, mode: "uncommitted" } }, rubric: "code", intent: "x", wait_seconds: 30 });
   assert.match(metadata.json.notes.join("\n"), /NOT A FULL REVIEW.*\(composer\.lock\)/);
-  assert.match(readFileSync(path.join(reviewDir(metadata.json.review_id), "r1/prompt.md"), "utf8"), /NOTHING OF THIS CHANGE IS SHOWN HERE[\s\S]*something else in the file changed, which is NOT shown here/);
+  assert.match(readFileSync(path.join(reviewDir(metadata.json.review_id), "r1/prompt.md"), "utf8"), /NOTHING OF THIS CHANGE IS SHOWN HERE[\s\S]*no package was added, removed or updated, but something besides versions, sources and checksums also changed in this file .* which is NOT shown here/);
 
   // Only the file mode of one lock file changed, next to a format without a summary: nothing is shown.
   const modes = newRepo("site-hidden-mode");

@@ -8,7 +8,7 @@ import path from "node:path";
 import { z } from "zod";
 import { expandHome } from "./config.js";
 import { envWithoutGit } from "./env.js";
-import { LOCKFILE, lockFormat, MAX_LOCK_BYTES, type LockChange, type LockContent } from "./lockfiles.js";
+import { LOCKFILE, lockFormat, MAX_LOCK_BYTES, type LockChange, type LockContent, type LockRecord } from "./lockfiles.js";
 
 export const GitSpec = z.object({
   repo: z.string().describe("Path to the git repository"),
@@ -24,8 +24,25 @@ export type GitSpec = z.infer<typeof GitSpec>;
 export class NoChangesError extends Error {}
 
 export interface ChangedFile {
+  /** As git stores it (from NUL-separated output, never git's quoted spelling). */
   path: string;
-  status: string; // A, M, D, R..., from --name-status; untracked files are A
+  status: string; // A, M, D, R100, C75..., from --raw; untracked files are A
+  /** For a rename or copy: the path before (v0.6 step 0). */
+  old_path?: string;
+  /** A submodule pointer on either side (mode 160000): the code it brings in is not in the patch. */
+  submodule?: true;
+  /** The name is not valid UTF-8; path holds it with \\xNN escapes. */
+  undecodable?: true;
+  /** git changed the file's mode, as "100644 -> 100755" (not for a file added or deleted). */
+  mode_change?: string;
+}
+
+/** How much of the change the prompt showed, per file (v0.6 step 0). */
+export interface Coverage {
+  /** Files whose diff was left out of the prompt, and why. */
+  left_out: { path: string; reason: "lockfile" | "binary" }[];
+  /** Files whose diff was cut, wholly or in part, by the prompt's size limit. */
+  cut: string[];
 }
 
 export interface GitInfo {
@@ -33,7 +50,10 @@ export interface GitInfo {
   mode: GitSpec["mode"];
   base_ref: string | null;
   base_sha: string;
+  /** The commit whose change is reviewed: HEAD, or in mode commit the commit given (before 0.6: always HEAD). */
   head_sha: string;
+  /** The repository's remote (origin, else the first one), without a user or password; null without one. */
+  remote_url?: string | null;
   branch: string | null;
   patch_file: string; // relative to review dir
   tree_dir: string; // relative to review dir
@@ -45,6 +65,10 @@ export interface GitInfo {
   gitlinks?: { path: string; sha: string }[];
   /** The changed files when the prompt shows nothing of the change: every diff left out, no lock file summary. */
   only_left_out?: string[];
+  /** What the prompt showed of each file (v0.6 step 0); absent in reviews made before it. */
+  coverage?: Coverage;
+  /** Each changed lock file: summary status, completeness and marks, computed before any display limit (v0.6 step 0). */
+  locks?: LockRecord[];
 }
 
 
@@ -73,7 +97,7 @@ const HARDEN = [
 ];
 const hardened = (cwd: string, args: string[]) => [...HARDEN, `--attr-source=${EMPTY_TREE_ID}`, "-C", cwd, ...args];
 /** Diffs that get replayed with git apply: standard a/ b/ prefixes whatever the user's diff settings. */
-const PATCH = ["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/"];
+const PATCH = ["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=none", "--submodule=short"];
 
 /**
  * --attr-source replaces the repo's .gitattributes, but git still reads .git/info/attributes, and
@@ -123,14 +147,83 @@ function defaultBase(root: string): string {
   throw new Error("Could not find a base branch (tried origin/HEAD, origin/main, main, origin/master, master). Pass git.base.");
 }
 
-function parseNameStatus(out: string): ChangedFile[] {
-  return out
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => {
-      const parts = line.split("\t");
-      return { status: parts[0], path: parts.at(-1)! };
+/**
+ * The changed files from `git diff --raw -z`: NUL-separated, so every path arrives as git stores it,
+ * with both paths of a rename and the modes that show a submodule pointer.
+ */
+export function parseRaw(out: Buffer): ChangedFile[] {
+  const fields = splitNul(out);
+  const files: ChangedFile[] = [];
+  for (let i = 0; i < fields.length; ) {
+    const meta = fields[i++];
+    if (!meta.startsWith(":")) continue;
+    const [srcMode, dstMode, , , status] = meta.slice(1).split(" ");
+    const first = fields[i++];
+    const second = /^[RC]/.test(status) ? fields[i++] : undefined;
+    files.push({
+      status,
+      path: second ?? first,
+      ...(second !== undefined ? { old_path: first } : {}),
+      ...(fields.bad.has(first) || (second !== undefined && fields.bad.has(second)) ? { undecodable: true as const } : {}),
+      ...(srcMode === "160000" || dstMode === "160000" ? { submodule: true as const } : {}),
+      ...(srcMode !== dstMode && srcMode !== "000000" && dstMode !== "000000" ? { mode_change: `${srcMode} -> ${dstMode}` } : {}),
     });
+  }
+  return files;
+}
+// --ignore-submodules=none: a user's diff.ignoreSubmodules setting must not hide a changed pointer.
+/**
+ * NUL-separated names, each decoded as strict UTF-8. A name that is not valid UTF-8 is kept with
+ * escapes (\\xNN) and listed in bad: decoding it loosely could make two files look like one.
+ */
+export function splitNul(out: Buffer): string[] & { bad: Set<string> } {
+  // ignoreBOM: a name may start with U+FEFF, and that character is part of the name.
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const bad = new Set<string>();
+  const parts: string[] = [];
+  let start = 0;
+  for (let i = 0; i <= out.length; i++) {
+    if (i < out.length && out[i] !== 0) continue;
+    const bytes = out.subarray(start, i);
+    try {
+      parts.push(decoder.decode(bytes));
+    } catch {
+      const escaped = [...bytes].map((b) => (b >= 0x20 && b < 0x7f && b !== 0x5c ? String.fromCharCode(b) : `\\x${b.toString(16).padStart(2, "0")}`)).join("");
+      bad.add(escaped);
+      parts.push(escaped);
+    }
+    start = i + 1;
+  }
+  return Object.assign(parts, { bad });
+}
+
+const RAW = ["diff", "--raw", "-z", "-M", "--abbrev=64", "--no-color", "--no-ext-diff", "--no-relative", "--ignore-submodules=none"];
+
+/** A remote address with no user, password, query or fragment, in URL form or in scp form (user@host:path). */
+export function plainRemote(url: string): string | null {
+  // git's <transport>::<address> form: clean the address inside it.
+  const helper = url.trim().match(/^([a-z0-9][a-z0-9+.-]*)::(.+)$/is);
+  if (helper) {
+    const inner = plainRemote(helper[2]);
+    return inner === null ? null : `${helper[1]}::${inner}`;
+  }
+  const plain = url
+    .trim()
+    .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/]*@/i, "$1")
+    .replace(/^[^/@:]+@(?=[^/:]+:)/, "")
+    .replace(/[?#].*$/s, "");
+  return plain || null;
+}
+
+/** The remote's address without a user or password (https://user:token@host/x becomes https://host/x). */
+function remoteUrl(root: string): string | null {
+  const names = runGit(root, ["remote"]).stdout.toString().split("\n").filter(Boolean);
+  const name = names.includes("origin") ? "origin" : names[0];
+  if (!name) return null;
+  const r = runGit(root, ["remote", "get-url", name]);
+  if (r.status !== 0) return null;
+  const url = r.stdout.toString().trim();
+  return plainRemote(url);
 }
 
 function countLines(patch: string): { insertions: number; deletions: number } {
@@ -173,20 +266,19 @@ function lockAfter(treeAbs: string, file: string): LockContent {
   return readFileSync(abs, "utf8");
 }
 
-/** Every changed lock file, whole, before and after. names is git's -z --name-status output, plus untracked files. */
-function lockChanges(root: string, baseSha: string, treeAbs: string, names: string, untracked: string[]): LockChange[] {
+/** Every changed lock file, whole, before and after, from the changed files (untracked ones included). */
+function lockChanges(root: string, baseSha: string, treeAbs: string, files: ChangedFile[], untracked: string[]): LockChange[] {
   const from = new Map<string, string>(); // path after the change -> path to compare it with
   // Files that exist after the change. At a deleted path something else may stand, so it is not looked at.
   const present = new Set(untracked);
-  const fields = names.split("\0");
-  for (let i = 0; i + 1 < fields.length; ) {
-    const status = fields[i++];
-    const old = fields[i++];
-    const now = /^[RC]/.test(status) ? fields[i++] : old;
-    const moved = now !== old && status.startsWith("R");
+  const modes = new Set(files.filter((f) => f.mode_change).map((f) => f.path));
+  for (const f of files) {
+    const old = f.old_path ?? f.path;
+    const now = f.path;
+    const moved = now !== old && f.status.startsWith("R");
     const comparable = moved && LOCKFILE.test(old) && lockFormat(old) === lockFormat(now);
     if (LOCKFILE.test(now)) from.set(now, comparable ? old : now);
-    if (status !== "D") present.add(now);
+    if (f.status !== "D") present.add(now);
     // Renamed to something that is not the same kind of lock file: the old one is gone.
     if (moved && LOCKFILE.test(old) && !(comparable && LOCKFILE.test(now))) from.set(old, old);
   }
@@ -194,6 +286,7 @@ function lockChanges(root: string, baseSha: string, treeAbs: string, names: stri
   return [...from].map(([now, old]) => ({
     path: now,
     ...(old !== now ? { old_path: old } : {}),
+    ...(modes.has(now) ? { mode_changed: true } : {}),
     // Read when the summary gets to the file, so files past its limit are never loaded.
     before: () => lockBefore(root, baseSha, old),
     after: () => (present.has(now) ? lockAfter(treeAbs, now) : null),
@@ -238,17 +331,22 @@ export function snapshotGit(spec: GitSpec, reviewDir: string, round: number): { 
   let files: ChangedFile[];
   let untracked: string[] = [];
   let afterRef: string | null = headSha; // the tree after the change; null: the index (uncommitted)
+  let reviewed = headSha; // head_sha: the commit whose change is reviewed
 
   if (spec.mode === "uncommitted") {
     afterRef = null;
     baseSha = headSha;
     baseRef = "HEAD";
     patch = gitBuf(root, [...PATCH, "HEAD"]);
-    files = parseNameStatus(git(root, ["diff", "--name-status", "--no-color", "--no-relative", "HEAD"]));
+    files = parseRaw(gitBuf(root, [...RAW, "HEAD"]));
     // Untracked files, as "new file" patches, without touching the index.
-    untracked = git(root, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean);
+    const names = splitNul(gitBuf(root, ["ls-files", "--others", "--exclude-standard", "-z"]));
+    // Such a file cannot be passed to git by name without changing it: refuse rather than miss it.
+    if (names.bad.size) throw new Error(`A new file's name is not valid UTF-8 (${[...names.bad][0]}); rename it or add it to .gitignore before a review.`);
+    untracked = names.filter(Boolean);
     for (const f of untracked) {
       patch = Buffer.concat([patch, gitBuf(root, [...PATCH, "--no-index", "--", "/dev/null", f], { okCodes: [0, 1] })]);
+      // A submodule cannot be untracked; a symbolic link or plain file is a new file.
       files.push({ path: f, status: "A" });
     }
   } else if (spec.mode === "base") {
@@ -257,7 +355,7 @@ export function snapshotGit(spec: GitSpec, reviewDir: string, round: number): { 
     if (!baseTip) throw new Error(`Base "${baseRef}" not found in ${root}.`);
     baseSha = git(root, ["merge-base", baseTip, headSha]).trim();
     patch = gitBuf(root, [...PATCH, baseSha, headSha]);
-    files = parseNameStatus(git(root, ["diff", "--name-status", "--no-color", "--no-relative", baseSha, headSha]));
+    files = parseRaw(gitBuf(root, [...RAW, baseSha, headSha]));
     const commits = git(root, ["rev-list", "--count", `${baseSha}..${headSha}`]).trim();
     notes.push(`${commits} commit(s) on ${branch ?? "HEAD"} since ${baseRef}.`);
     if (git(root, ["status", "--porcelain"]).trim()) notes.push("The working tree has uncommitted changes; they are not part of this review (mode base reviews commits).");
@@ -266,7 +364,7 @@ export function snapshotGit(spec: GitSpec, reviewDir: string, round: number): { 
     baseSha = EMPTY_TREE;
     baseRef = null;
     patch = gitBuf(root, [...PATCH, EMPTY_TREE, headSha]);
-    files = parseNameStatus(git(root, ["diff", "--name-status", "--no-color", "--no-relative", EMPTY_TREE, headSha]));
+    files = parseRaw(gitBuf(root, [...RAW, EMPTY_TREE, headSha]));
     if (git(root, ["status", "--porcelain"]).trim()) notes.push("The working tree has uncommitted changes; they are not part of this review (mode all reviews HEAD).");
   } else {
     const commitSha = tryRev(root, spec.commit ?? "HEAD");
@@ -274,8 +372,9 @@ export function snapshotGit(spec: GitSpec, reviewDir: string, round: number): { 
     baseSha = tryRev(root, `${commitSha}^`) ?? EMPTY_TREE;
     baseRef = `${commitSha.slice(0, 12)}^`;
     patch = gitBuf(root, [...PATCH, baseSha, commitSha]);
-    files = parseNameStatus(git(root, ["diff", "--name-status", "--no-color", "--no-relative", baseSha, commitSha]));
+    files = parseRaw(gitBuf(root, [...RAW, baseSha, commitSha]));
     afterRef = commitSha;
+    reviewed = commitSha; // the commit given, not whatever is checked out
   }
   // Every submodule pointer after the change, unchanged ones included (a .gitmodules edit still
   // needs them): from the index for uncommitted work, else from the reviewed commit's tree.
@@ -320,13 +419,13 @@ export function snapshotGit(spec: GitSpec, reviewDir: string, round: number): { 
   const locks =
     spec.mode === "all"
       ? []
-      : lockChanges(root, baseSha, treeAbs, git(root, ["diff", "--name-status", "-z", "-M", "--no-color", "--no-ext-diff", "--no-relative", baseSha, ...(afterRef ? [afterRef] : [])]), untracked);
+      : lockChanges(root, baseSha, treeAbs, files, untracked);
 
   const sha256 = createHash("sha256").update(baseSha).update(patch).digest("hex");
   // Decoded only for the prompt and counts; the stored patch and the tree keep the exact bytes.
   const text = patch.toString("utf8");
   return {
-    info: { repo_root: root, mode: spec.mode, base_ref: baseRef, base_sha: baseSha, head_sha: headSha, branch, patch_file: patchFile, tree_dir: treeDir, files, ...countLines(text), notes, gitlinks },
+    info: { repo_root: root, mode: spec.mode, base_ref: baseRef, base_sha: baseSha, head_sha: reviewed, remote_url: remoteUrl(root), branch, patch_file: patchFile, tree_dir: treeDir, files, ...countLines(text), notes, gitlinks },
     patch: text,
     sha256,
     locks,

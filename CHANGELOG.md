@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+First step of the merge gate (TASKS, v0.6 design): git reviews record what a gate needs to decide whether a pull request may merge without a person. Nothing decides on it yet.
+
+- Fixed: in mode `commit`, `head_sha` recorded the checked-out HEAD instead of the commit that was reviewed.
+- A git round records the repository's remote address (`remote_url`, with any user or password removed), both paths of a rename (`old_path`), changed submodule pointers (`submodule`), which files' diffs were left out of the prompt or cut by its size limit (`coverage`), and a record per changed lock file (`locks`): whether its summary was complete, whether anything besides versions, sources and checksums changed, and how many downgrades, major jumps, new packages, swapped sources and packages that newly run code it had, counted before any display limit.
+- The lock file summary marks a package that newly runs code by itself: an npm install script, Composer autoloaded files or a Composer plugin, also on an update.
+- The lock file summary now says when something besides versions, sources and checksums changed in a file next to package updates (an autoload rule, an install script, a move to `packages-dev`), and a file where only the content hash or the formatting changed no longer counts as unexplained.
+- Changed files are read from git's NUL-separated output: a name with a line break or other unusual characters is shown in quotes in `change.md` and can no longer add a line to it. Renames show both paths, and submodule pointers say that the code they point to is not in the change.
+- Decisions carried by `follows` keep whether their finding was blocking or over the limit.
+- A changed file mode (for example made executable) is recorded per file, and on a lock file it is mentioned in the summary as not shown.
+- README: `npm run check:isolation` needs a clone of this repository; the script is not in the npm package.
+
 ## 0.5.2 (2026-12-20)
 
 - Listed in the official MCP Registry as `io.github.Insightful3/review-bus`: `server.json` describes the npm package, and `package.json` names the registry entry in `mcpName`, which the registry checks to confirm the npm package belongs to it.

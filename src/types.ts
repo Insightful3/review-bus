@@ -70,6 +70,9 @@ export interface Decision {
   confidential?: boolean;
   /** The earlier decision this one was marked as repeating: a newer acceptance supersedes it. */
   supersedes?: string;
+  /** The finding blocked, or would have blocked but was over the round's limit (v0.6 step 0: the gate checks carried blockers). */
+  blocking?: boolean;
+  over_limit?: boolean;
 }
 
 export interface AuthorInfo {
