@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.2 (2026-12-20)
+
+- Listed in the official MCP Registry as `io.github.Insightful3/review-bus`: `server.json` describes the npm package, and `package.json` names the registry entry in `mcpName`, which the registry checks to confirm the npm package belongs to it.
+
 ## 0.5.1 (2026-12-20)
 
 - The Codex reviewer works on Linux when Codex is installed in the home folder (npm under nvm, for example). Codex's sandbox on Linux starts Codex's own program again, and the read-only profile had closed it along with the rest of the home folder, so every reviewer command failed. The profile now also allows reading the folder of Codex's program, found from the reviewer's command (for npm, the platform package's `vendor/<target>` folder), and nothing else of the home folder. A native Codex program opens its folder only when that folder holds nothing but the files of Codex's release bundle. A reviewer that still fails says in its error why the folder could not be found.

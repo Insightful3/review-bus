@@ -1,7 +1,8 @@
 {
   "name": "review-bus",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Cross-agent review: an agent submits work (documents, code changes, web pages), other agents or people review it, and the author must answer every blocking finding. MCP server, rb CLI and web inbox.",
+  "mcpName": "io.github.Insightful3/review-bus",
   "keywords": [
     "mcp",
     "model-context-protocol",

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Insightful3/review-bus",
+  "title": "review-bus",
+  "description": "Cross-agent review: agents submit code or documents, another vendor's model reviews, authors answer.",
+  "repository": {
+    "url": "https://github.com/Insightful3/review-bus",
+    "source": "github"
+  },
+  "version": "0.5.2",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "review-bus",
+      "version": "0.5.2",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
