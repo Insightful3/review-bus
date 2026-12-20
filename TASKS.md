@@ -104,6 +104,75 @@ From reviewing dependency updates (20 Dec 2026).
 - [x] Lock file changes in the prompt: packages updated, added and removed for `composer.lock`, `package-lock.json` and `npm-shrinkwrap.json`, a warning in the prompt and the result when nothing of a change was shown, and a dependency check in the `code` rubric. Reviewed in rv_01maa9cc5vte2w3zk37sjw9ktb and rv_01maa9s417stgq7f9xnsksqq5y (Codex and Antigravity)
 - [ ] Summaries for other lock formats (`yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`, ...), which only get a pointer to `change.patch`
 
+## v0.6 design: merge gate (20 Dec 2026)
+
+Approved by the owner on 20 Dec 2026, as written; nothing is built yet. The owner's proposed answers under "Decisions for the owner" stand. Revised after rv_01maanymj093nkvc8y01v26s0j rounds 1 to 3 (Codex and Antigravity; Antigravity was out of quota in rounds 2 and 3). The problem: agents open pull requests all day, and review-bus already reviews each change, but a person still has to look at every one to decide whether it may merge. Most are small and well reviewed; a few are risky. The gate says which is which, with its reasons, so a person sees only the changes that need one. Its rule: when in doubt, a person.
+
+### What it is, and what it is not
+
+1. **A decision, never a merge.** `rb gate` (and an MCP tool `review_gate`) answers `pass` or `person`, with a score from 0 to 100 and the reason behind every part. review-bus still writes to no repository and calls no GitHub or Bitbucket API. Exit codes: 0 pass (only in enforce mode), 1 person, 2 error, 3 shadow mode (whatever the answer), so a shadow run can never be read as permission to merge.
+2. **The whole pull request, as CI sees it.** CI passes the trusted values: `rb gate <review_id> --repo <remote URL> --pr <number> --target <branch> --head <sha> --author <vendor>`, where `--author` comes from the pipeline's own record of which agent pushed the head, not from review-bus. The gate computes the merge base of target and head in the local clone and the patch from there to head, and passes only if the review's last round reviewed exactly that: mode `base` against the same target, the same base commit, the same head commit and the same patch hash. Mode `commit` counts only when the pull request is that single commit. A review of uncommitted work, of an older head, of part of the commits or against another target gives `person`. Documents and pages are not gated.
+3. **Hard stops before any score.** Any of these gives `person`, whatever the score:
+   - the review is not approved: escalated, failed, canceled, changes requested, or awaiting a sign-off;
+   - the review stage is `draft` (draft rules block only critical findings), or the rubric is not on the gate's list (default: `code`);
+   - the last round had fewer than two reviewers, or they were not from at least two vendors, or one of them is from the author's vendor, or not every one returned the verdict `approve` (a `comment` or a failed reviewer counts as no). Only headless reviewers from the protected config count; pull reviewers (a person or an agent claiming the work) never count toward this;
+   - the author's vendor is unknown, was declared by the author rather than recognised from the MCP client, or differs from the `--author` CI passed (an MCP client name is not proof of authorship; the pipeline's record is);
+   - any blocking finding, in any round, was deferred or rejected by the author, or was accepted but closed without a re-review; a person's sign-off is the only thing that clears such a finding. Findings over the per-round blocking cap (`over_limit`) count as blocking here. The check covers every review in the store of the same repository whose reviewed head is a commit of this pull request, with or without `follows`, and the whole `follows` chain of each: a fresh submission cannot leave an earlier blocker behind. A review that cannot be read gives `person`;
+   - part of the change was not shown to the reviewers: any left-out file (binary, or a lock file without a complete summary), a diff cut at the prompt limit, or a submodule pointer or `.gitmodules` change (the code it brings in was not reviewed);
+   - the lock file summary marks a downgrade, a changed source or checksum at the same version, or a file it could not read; or a lock file changed anything besides versions, sources, checksums and the content hash (an autoload rule, an install script), even next to an ordinary update;
+   - the change touches a path on the always-person list (by default `.github/`, `bitbucket-pipelines.yml` and other CI and deploy files, migrations, and anything the config adds), or a path rule with risk 100. Renames count on both sides: moving a file out of a protected folder is a change to that folder. Paths come from git's NUL-separated output, never its quoted form, and a path that cannot be decoded gives `person`;
+   - the review was made by an older review-bus that does not record what the gate needs (step 0 below).
+4. **Four scores, weighted, against a threshold.** Each criterion gives 0 to 100; the gate takes their weighted average and passes when it is at least `gate.threshold` (default 75). Weights are in the config and are normalised.
+   - **Review evidence** (default weight 40): 100, minus 10 when the last round had exactly two reviewers (three or more: no deduction), minus 15 for each round beyond the first, minus 10 for each advisory finding rated high that was left open (at most 30). Never below 0.
+   - **Change scope** (default weight 20): from added plus removed lines: up to 50 gives 100, up to 200 gives 85, up to 500 gives 60, up to 1,000 gives 35, more gives 10; minus 10 when more than 15 files changed.
+   - **Blast radius** (default weight 25): path rules in the config, each with a risk from 0 to 100; built-in defaults are docs and tests 0, any path no rule matches 30, lock files 50 (70 with a major or 0.x minor jump). The score is 100 minus the highest risk of any path the change touches, renames counted on both sides. Risk 100 is a hard stop (step 3), not a low score, so no weighting can pass it.
+   - **Author track record** (default weight 15): from earlier closed reviews by the same author (vendor and MCP client) in the same repository, identified by its remote URL, not by the local folder. Only reviews closed before this review started count, so later events cannot change the answer. Score: 100 times the share of those reviews approved without escalation, minus 5 for each blocking finding per round on average; between 0 and 100. With n such reviews, its weight is 15 times n/10 up to n = 10, and with fewer than 10 its score is a neutral 50. The gate records the numbers it used.
+
+   Two worked examples. (a) Two reviewers, one round, 40 lines in `src/`, an author with 4 earlier reviews: evidence 90, scope 100, blast radius 70, track record 50 with weight 6; (90x40 + 100x20 + 70x25 + 50x6) / 91 = 84.1, pass. (b) The same with three rounds, 600 lines and a major update in a lock file: evidence 60, scope 35, blast radius 30; (60x40 + 35x20 + 30x25 + 50x6) / 91 = 45.6, person.
+5. **Own criteria are config, not code.** `gate.criteria` can add criteria of the same two kinds the built-in ones use: path rules and size rules, each with a weight. Own criteria never remove a hard stop.
+6. **The answer is kept, with its inputs.** Every gate call is recorded in the review: time, repository, target, head, mode, the policy (config section and its hash), the track-record numbers, the answer, the score and the reasons. The result and `report.md` show the last one. Given the same recorded inputs the gate gives the same answer.
+7. **Shadow mode first.** With `gate.mode: "shadow"` the gate exits 3 and its answer reads "would pass" or "would ask a person". Every answer is stored with the pull request number CI passed. The owner records what really happened with `rb gate --record --repo <URL> --pr <number> --head <sha> merged|fixed|rejected` ("fixed": it needed changes a person asked for), tied to the gate answer for that head. `rb gate --history` shows shadow answers next to those outcomes, and `rb gate --replay` recomputes recorded inputs under the current policy, so a tuned threshold can be checked against the outcomes already recorded. Enforce mode is a separate, explicit config change.
+
+### Trust: who may write what
+
+The gate trusts the reviews and the config it reads, so enforcement needs them out of the authoring agents' reach. Prerequisites for enforce mode, not for shadow mode:
+- review-bus, its review store, its config and any signing key belong to an account the authoring agents cannot write to, and no job that runs code from a pull request (tests, builds, install scripts) runs under that account or can reach those files;
+- the gate runs in its own CI job on that machine (a self-hosted runner), whose definition comes from the target branch or the runner's own settings, never from the pull request, and which runs nothing from the pull request; it reads repository, target and head from CI itself. An answer passed on by an agent is never used;
+- if the gate cannot run where CI runs, it signs its answer with a key the agents cannot read, bound to repository, target, head, review, policy hash and mode, and CI checks all of them. Until then: shadow mode only.
+
+### Build order
+
+0. Record what the gate needs (useful on its own, so released first): the reviewed commit in mode `commit` (today `head_sha` is the checked-out HEAD, a bug), the repository's remote URL, both paths of every rename, per file whether it was left out or cut, the lock file marks and their completeness as data computed before any display limit (including whether anything besides versions, sources, checksums and the content hash changed), how the author's vendor was found, the blocking and over-limit flags on decisions carried by `follows`, changed submodule pointers, and all changed paths from git's NUL-separated output. Older reviews lack them and always get `person`.
+1. The gate in shadow mode: hard stops, scores, recorded answers, `--record` and `--history`, `rb gate` and `review_gate`.
+2. The owner's pipeline runs it in shadow on every pull request.
+3. Promotion to enforce mode, decided by the owner: at least 50 distinct pull requests (by repository and number) with a recorded outcome, all evaluated (or replayed) under the policy being promoted, at least 10 of them passes, and no pass on a change the owner then had to fix or reject. Changing the policy restarts the count for the new policy, except for what `--replay` can recompute. A pass on any head of a pull request that was then fixed or rejected counts as a false pass, even when a later head merged. One false pass found after promotion sends the gate back to shadow mode.
+4. Enforce mode in the pipeline, once the trust prerequisites hold.
+
+### Decisions for the owner
+
+- **First user:** the owner's agent pipeline, where agents open pull requests that a CI pipeline checks. Proposed: yes.
+- **Hard stops:** fixed (proposed); the config can only add to them (always-person paths, risk-100 paths, gated rubrics).
+- **Shadow first,** with the promotion and rollback rule in step 3 of the build order. Proposed: yes.
+- **Trust:** a separate account for review-bus and a self-hosted CI runner (proposed), or signed answers.
+- **Default weights and threshold:** 40 / 20 / 25 / 15 and 75, tuned in shadow mode.
+
+### Known limits
+
+- The track record is thin today: about 60 reviews, nearly all by one author. It will matter only once several agents and repositories have history.
+- The scores are rules of thumb, not measurements: shadow mode is how they get tested.
+- The gate trusts the reviewers' work. A problem every reviewer misses still passes; the gate only makes visible how much review a change had, and sends everything uncertain to a person.
+
+### Tests (with fakes)
+
+- Each hard stop gives `person` on an otherwise perfect review: a draft review, a `comment` verdict, a single reviewer, two reviewers of one vendor, a declared author vendor, a pull reviewer's approval, an author vendor that differs from CI's, a deferred or rejected blocking finding, an unresolved over-limit finding, a follow-up review whose followed review deferred a blocker, a fresh review of the same pull request submitted without `follows` after a deferred blocker, a submodule update, a workflow file with a non-ASCII name, a binary file next to a text edit, a cut diff, a lock file downgrade beyond the display limit, a lock file autoload change next to a package update, a workflow moved out of `.github/`, a risk-100 path, a review from an older version.
+- The two worked examples give 84.1 (pass) and 45.6 (person).
+- A clean, small, well-reviewed change passes; score exactly 75 passes, 74.9 does not.
+- A pull request of two commits reviewed in mode `commit` for one of them, a review of an older head, and a review against another target give `person`.
+- Each criterion moves the way the rules say; weights are normalised; own criteria count but cannot pass a hard stop.
+- Track record: fewer than 10 earlier reviews gives a neutral score with a smaller weight; a review that closes after this one started does not count; a moved clone of the same remote keeps the history.
+- Promotion counts pull requests, not heads, and a fixed or rejected pull request counts as a false pass even if a later head passed and merged.
+- Shadow mode exits 3 whatever the answer; `--record`, `--history` and `--replay` work; the same recorded inputs give the same answer.
+
 ## v0.4 design: decisions that stay decided (27 Nov 2026)
 
 Built 27 Nov 2026 (steps 1 to 11), unreleased. Differences from the draft: a repeat of an accepted finding is not softened (the fix did not hold), and only a repeat id the reviewers were never shown adds a note. The problem: an author rejects or defers a finding with a reason, and the same point comes back anyway.
