@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-20)
 
 Dependency updates can be reviewed. Until now a change that only touched a lock file reached reviewers as one "left out" note, and could come back approved without anyone seeing it.
 
