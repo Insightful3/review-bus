@@ -7,6 +7,8 @@ import {
   type ToolTaskHandler,
 } from "@modelcontextprotocol/sdk/experimental/tasks/index.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { renderAnswer } from "./gate.js";
+import { plainRemote } from "./git.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
@@ -94,6 +96,11 @@ function resultPayload(review: Review, includeAdvisory: boolean, full = false) {
     },
     max_blocking: round?.policy?.max_blocking ?? null,
     findings,
+    // The latest merge gate answer, without its facts (review.json keeps those).
+    gate: (() => {
+      const g = review.gate?.at(-1);
+      return g ? { at: g.at, mode: g.mode, answer: g.answer, score: g.score, threshold: g.threshold, pr: g.pr, head: g.head, policy_hash: g.policy_hash, stops: g.stops } : null;
+    })(),
     ...pullHint(review),
   };
 }
@@ -193,6 +200,8 @@ export function createServer(engine: Engine): { server: McpServer; trackTaskRequ
                 arguments: {
                   ...a,
                   ...("token" in a ? { token: "[redacted]" } : {}),
+                  // review_gate's repository address may carry a password or token.
+                  ...("repo" in a ? { repo: typeof a.repo === "string" ? (plainRemote(a.repo) ?? "[redacted]") : "[redacted]" } : {}),
                   ...("artifact" in a ? { artifact: logSafeArtifact(a.artifact) } : {}),
                   ...("related" in a ? { related: logSafeRelated(a.related) } : {}),
                   ...("changes" in a ? { changes: Array.isArray(a.changes) ? `[${a.changes.length} changes]` : "[redacted]" } : {}),
@@ -676,6 +685,33 @@ export function createServer(engine: Engine): { server: McpServer; trackTaskRequ
     async (args) => {
       try {
         return jsonReply(status(engine.release(args.review_id, args.reviewer, args.by, args.claim_id)));
+      } catch (err) {
+        return errorReply(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "review_gate",
+    {
+      description:
+        "Merge gate: whether a reviewed pull request may merge without a person (pass or person, a score and the reasons). It never merges. " +
+        "Pass the values CI read from the pull request: repository URL, pull request number, target branch and its commit, head commit and the vendor of the agent that pushed it. " +
+        "In shadow mode (the default) the answer says what the gate would do. An answer an authoring agent passes on is not proof for CI: CI calls the gate itself.",
+      inputSchema: {
+        review_id: z.string(),
+        repo: z.string().describe("The repository's remote URL"),
+        pr: z.string().describe("The pull request's number"),
+        target: z.string().describe("The branch the pull request merges into"),
+        target_sha: z.string().describe("That branch's current commit, as CI sees it (full id)"),
+        head: z.string().describe("The pull request's head commit"),
+        author: z.enum(["anthropic", "openai", "google", "other"]).describe("The vendor of the agent that pushed the head"),
+      },
+    },
+    async (args) => {
+      try {
+        const r = engine.gate(args);
+        return { content: [{ type: "text" as const, text: renderAnswer(r) }, { type: "text" as const, text: JSON.stringify(r) }] };
       } catch (err) {
         return errorReply(err);
       }

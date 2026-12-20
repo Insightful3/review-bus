@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-First step of the merge gate (TASKS, v0.6 design): git reviews record what a gate needs to decide whether a pull request may merge without a person. Nothing decides on it yet.
+The merge gate, in shadow mode (TASKS, v0.6 design): `rb gate` and the MCP tool `review_gate` say whether a reviewed pull request may merge without a person, and git reviews record what the gate needs.
+
+- `rb gate <review_id> --repo --pr --target --head --author`: hard stops first (a review that is not of exactly this pull request, fewer than two approving reviewers from two other vendors, an open or deferred blocker anywhere in the pull request's reviews, anything reviewers were not shown, lock file risks, CI and deploy paths, and more), then a weighted score against a threshold of 75. Every answer is recorded in the review with the facts it was computed from. Shadow mode (the default) exits 3 whatever the answer; enforce mode exits 0 for pass and 1 for a person.
+- `rb gate --record merged|fixed|rejected` notes what happened to a pull request; `rb gate --history [--replay]` compares answers with outcomes and counts passes and false passes under the current settings.
+- The `gate` section of the config: mode, threshold, weights, gated rubrics, extra always-person paths, path risks and own criteria.
 
 - Fixed: in mode `commit`, `head_sha` recorded the checked-out HEAD instead of the commit that was reviewed.
 - A git round records the repository's remote address (`remote_url`, with any user or password removed), both paths of a rename (`old_path`), changed submodule pointers (`submodule`), which files' diffs were left out of the prompt or cut by its size limit (`coverage`), and a record per changed lock file (`locks`): whether its summary was complete, whether anything besides versions, sources and checksums changed, and how many downgrades, major jumps, new packages, swapped sources and packages that newly run code it had, counted before any display limit.

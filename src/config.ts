@@ -107,6 +107,45 @@ const Config = z.object({
   // without sending a progressToken. Only for clients known not to time out a long tool call: no
   // progress is sent to keep them alive. Empty by default.
   long_wait_clients: z.array(z.string()).default([]),
+  // The merge gate (rb gate, review_gate): whether a reviewed pull request may merge without a person.
+  gate: z
+    .object({
+      // shadow: answers and records, exit code 3 whatever the answer. enforce: 0 pass, 1 person.
+      mode: z.enum(["shadow", "enforce"]).default("shadow"),
+      threshold: z.number().min(0).max(100).default(75),
+      weights: z
+        .object({
+          evidence: z.number().min(0).default(40),
+          scope: z.number().min(0).default(20),
+          blast_radius: z.number().min(0).default(25),
+          track_record: z.number().min(0).default(15),
+        })
+        .default({ evidence: 40, scope: 20, blast_radius: 25, track_record: 15 }),
+      rubrics: z.array(z.string()).default(["code"]),
+      // Added to the built-in always-person paths (CI and deploy files, migrations).
+      always_person: z.array(z.string()).default([]),
+      // Checked before the built-in risks (docs and tests 0, lock files 50 or 70, anything else 30). Risk 100 needs a person.
+      path_rules: z.array(z.object({ pattern: z.string(), risk: z.number().min(0).max(100) })).default([]),
+      criteria: z
+        .array(
+          z.object({
+            name: z.string(),
+            weight: z.number().min(0),
+            paths: z.array(z.object({ pattern: z.string(), score: z.number().min(0).max(100) })).default([]),
+            size: z.array(z.object({ max_lines: z.number().int().min(0), score: z.number().min(0).max(100) })).default([]),
+          }),
+        )
+        .default([]),
+    })
+    .default({
+      mode: "shadow",
+      threshold: 75,
+      weights: { evidence: 40, scope: 20, blast_radius: 25, track_record: 15 },
+      rubrics: ["code"],
+      always_person: [],
+      path_rules: [],
+      criteria: [],
+    }),
   policy: z
     .object({
       max_blocking: z.number().int().positive().default(5),

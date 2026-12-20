@@ -1,3 +1,4 @@
+import type { GateRecord } from "./gate.js";
 import type { ReviewerFinding } from "./spec/reviewer-output.js";
 import type { Stage } from "./policy.js";
 import type { Effort, ReviewerSpec, SettingSource, Vendor } from "./settings.js";
@@ -194,5 +195,7 @@ export interface Review {
   preparing?: { pid: number; host: string; started_at: string } | null;
   rounds: Round[];
   signoff?: { by: string; note: string; at: string; from_state: ReviewState };
+  /** Every merge gate answer for this review, with the facts it was computed from (v0.6). */
+  gate?: GateRecord[];
   history: HistoryEntry[];
 }

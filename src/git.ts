@@ -3,7 +3,7 @@
 import { spawnSync } from "node:child_process";
 import { Worker } from "node:worker_threads";
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { expandHome } from "./config.js";
@@ -104,6 +104,9 @@ const PATCH = ["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv
  * a filter switched on there would run its command. Such repos are refused rather than half handled.
  */
 function refuseInfoAttributes(root: string): void {
+  // Grafts rewrite a commit's parents for this clone only (replacement objects are off, see NO_FETCH_ENV).
+  const grafts = gitBuf(root, ["rev-parse", "--path-format=absolute", "--git-path", "info/grafts"]).toString().trim();
+  if (existsSync(grafts)) throw new Error(`${grafts} rewrites commit history for this clone only. Remove it or review a clean clone.`);
   const file = gitBuf(root, ["rev-parse", "--path-format=absolute", "--git-path", "info/attributes"]).toString().trim();
   let text = "";
   try {
@@ -117,7 +120,9 @@ function refuseInfoAttributes(root: string): void {
 }
 // No network and no writes into .git: a partial clone must not fetch missing objects (that contacts
 // a remote and can run a configured transport command). A missing object is an error instead.
-const NO_FETCH_ENV = { GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" };
+// GIT_NO_REPLACE_OBJECTS: a clone's replacement objects (git replace) would let a commit id stand
+// for another tree; every snapshot and gate reads the real objects.
+const NO_FETCH_ENV = { GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1" };
 const runGit = (cwd: string, args: string[], extra: { maxBuffer?: number; env?: NodeJS.ProcessEnv } = {}) =>
   spawnSync("git", hardened(cwd, args), { maxBuffer: extra.maxBuffer, env: { ...envWithoutGit(), ...NO_FETCH_ENV, ...extra.env } });
 
@@ -226,12 +231,16 @@ function remoteUrl(root: string): string | null {
   return plainRemote(url);
 }
 
-function countLines(patch: string): { insertions: number; deletions: number } {
+/** Added and removed lines inside hunks only: a changed line may itself start with ++ or --. */
+export function countLines(patch: string): { insertions: number; deletions: number } {
   let insertions = 0;
   let deletions = 0;
+  let inHunk = false;
   for (const line of patch.split("\n")) {
-    if (line.startsWith("+") && !line.startsWith("+++")) insertions++;
-    else if (line.startsWith("-") && !line.startsWith("---")) deletions++;
+    if (line.startsWith("diff --git ")) inHunk = false;
+    else if (line.startsWith("@@")) inHunk = true;
+    else if (inHunk && line.startsWith("+")) insertions++;
+    else if (inHunk && line.startsWith("-")) deletions++;
   }
   return { insertions, deletions };
 }
@@ -297,6 +306,38 @@ function lockChanges(root: string, baseSha: string, treeAbs: string, files: Chan
  * Records the change as base SHA + patch and builds the reviewers' copy at r<n>/tree.
  * Returns the info, the patch text and a hash that identifies this exact change.
  */
+/**
+ * A pull request as the gate sees it, computed in the local clone from what CI passed: the merge
+ * base of target and head, the commits between them, and the hash of the patch exactly as a review
+ * in mode base would have stored it (same git options). Never fetches.
+ */
+export function pullRequestRange(repo: string, targetCommit: string, head: string): { base_sha: string; head_sha: string; commits: string[]; patch_sha256: string } {
+  // Both are commits CI read from the pull request: the clone's own branch names are not trusted.
+  for (const c of [targetCommit, head]) if (!FULL_COMMIT.test(c)) throw new Error(`${c} is not a full commit id.`);
+  const root = git(repo, ["rev-parse", "--show-toplevel"]).trim();
+  refuseInfoAttributes(root);
+  // A shallow clone's history ends early: commits of the pull request could be missing from it.
+  if (git(root, ["rev-parse", "--is-shallow-repository"]).trim() === "true") throw new Error(`the clone at ${root} is shallow; fetch its full history (git fetch --unshallow).`);
+  const headSha = tryRev(root, head);
+  if (!headSha) throw new Error(`Head ${head} is not in the clone at ${root}; fetch it first.`);
+  const targetSha = tryRev(root, targetCommit);
+  if (!targetSha) throw new Error(`The target commit ${targetCommit} is not in the clone at ${root}; fetch it first.`);
+  const baseSha = git(root, ["merge-base", targetSha, headSha]).trim();
+  const commits = git(root, ["rev-list", `${baseSha}..${headSha}`]).split("\n").filter(Boolean);
+  const patch = gitBuf(root, [...PATCH, baseSha, headSha]);
+  return { base_sha: baseSha, head_sha: headSha, commits, patch_sha256: createHash("sha256").update(patch).digest("hex") };
+}
+
+/** A full commit id: exactly 40 (SHA-1) or 64 (SHA-256) lowercase hex characters. */
+export const FULL_COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** Whether ancestor is head or one of its ancestors, in the clone (both full commit ids). */
+export function containsCommit(repo: string, head: string, ancestor: string): boolean {
+  if (head === ancestor) return true;
+  const r = runGit(repo, ["merge-base", "--is-ancestor", ancestor, head]);
+  return r.status === 0;
+}
+
 /** snapshotGit in a worker thread (git-worker.ts), so the event loop keeps serving meanwhile. */
 export function snapshotGitAsync(spec: GitSpec, reviewDir: string, round: number): Promise<{ info: GitInfo; sha256: string }> {
   return new Promise((resolve, reject) => {

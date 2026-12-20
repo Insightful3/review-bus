@@ -344,6 +344,11 @@ export function renderSummary(review: Review, includeAdvisory = true, full = tru
     const unanswered = blocking.filter((f) => !f.response).length;
     if (blocking.length) lines.push(`- Unanswered blocking findings: ${unanswered}`);
     if (review.signoff) lines.push(`- Signed off by ${review.signoff.by} on ${review.signoff.at}${review.signoff.note ? `: ${review.signoff.note}` : ""}`);
+    const g = review.gate?.at(-1);
+    if (g) {
+      const said = g.mode === "shadow" ? `would ${g.answer === "pass" ? "pass" : "ask a person"} (shadow mode)` : g.answer === "pass" ? "pass" : "a person must decide";
+      lines.push(`- Merge gate: ${said}, score ${g.score} (threshold ${g.threshold}), PR ${g.pr} head ${g.head.slice(0, 12)}, ${g.at}${g.stops.length ? `; ${g.stops.length} hard stop(s): ${g.stops.slice(0, 3).join("; ")}${g.stops.length > 3 ? "; ..." : ""}` : ""}`);
+    }
     if (review.notes.length) {
       lines.push("", "## Notes", "", ...review.notes.map((n) => `- ${n}`));
     }

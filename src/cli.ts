@@ -12,6 +12,7 @@ import type { Stage } from "./policy.js";
 import { Effort, type ReviewerSpec } from "./settings.js";
 import { renderSummary } from "./store.js";
 import { checkRubricPath, listRubrics } from "./rubrics.js";
+import { exitCode as gateExit, renderAnswer } from "./gate.js";
 import type { AuthorInfo, Review, ReviewState } from "./types.js";
 
 const USAGE = `rb: submit work for review by other agents, and answer the findings.
@@ -32,6 +33,9 @@ Usage:
   rb claim <review_id> <reviewer> --by <your name>
   rb post <review_id> <reviewer> (--file <answer.json> | --decline <reason>) [--model <model>] [--token-stdin]
   rb release <review_id> <reviewer> --claim-id <id> --by <your name>
+  rb gate <review_id> --repo <url> --pr <number> --target <branch> --target-sha <sha> --head <sha> --author <vendor>
+  rb gate --record <merged|fixed|rejected> --repo <url> --pr <number> --head <sha>
+  rb gate --history [--replay]
   rb rubrics
   rb rubric-check <folder>
   rb serve [--port 7777] [--host 127.0.0.1]
@@ -51,15 +55,21 @@ pending, claim and post are for pull reviewers (type "pull" in config): a person
 fetches the work and answers with reviewer output JSON (claim prints the prompt and the schema).
 post asks for the claim token without showing it; scripts pass it in REVIEW_BUS_CLAIM_TOKEN or on
 standard input with --token-stdin (never as an argument: it would land in shell history).
+gate says whether a reviewed pull request may merge without a person; it never merges. CI passes the
+values it read from the pull request itself. Exit codes of gate: 3 in shadow mode (whatever the answer),
+0 pass and 1 a person must decide in enforce mode, 2 error. --record notes what really happened to a pull
+request; --history lists answers next to outcomes, with --replay recomputed under the current settings.
 Exit codes: 0 approved or awaiting sign-off, 2 changes requested, escalated or failed, 1 error.
 Config: REVIEW_BUS_CONFIG, else ~/.review-bus/config.json.`;
 
 /** A person at the terminal: no vendor, so no reviewer is filtered out and no note is added. */
 const PERSON: AuthorInfo = { client: "rb", vendor: null, vendor_source: "person" };
 
+/** rb gate's errors exit 2: exit 1 means "a person must decide" there, and an error must never read as an answer. */
+let failCode = 1;
 function fail(msg: string): never {
   console.error(`rb: ${msg}`);
-  process.exit(1);
+  process.exit(failCode);
 }
 
 function parseReviewer(s: string): ReviewerSpec {
@@ -155,6 +165,7 @@ async function follow(engine: Engine, id: string): Promise<Review> {
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
+  if (cmd === "gate") failCode = 2;
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
     console.log(USAGE);
     return;
@@ -191,12 +202,24 @@ async function main() {
       host: { type: "string" },
       name: { type: "string" },
       follows: { type: "string" },
+      repo: { type: "string" },
+      pr: { type: "string" },
+      target: { type: "string" },
+      "target-sha": { type: "string" },
+      head: { type: "string" },
+      author: { type: "string" },
+      record: { type: "string" },
+      history: { type: "boolean" },
+      replay: { type: "boolean" },
+      json: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
   // rb submit --help (or -h after any command) shows the help instead of running the command.
   if (v.help) {
     console.log(USAGE);
+    // For gate, never exit 0: a CI job reading 0 as "pass" must not get it from a help text.
+    if (cmd === "gate") process.exitCode = 2;
     return;
   }
   // Checking a rubric needs no config (a pack author may not have one).
@@ -310,6 +333,42 @@ async function main() {
     case "cancel": {
       const r = engine.cancel(id());
       console.log(`${r.id}  ${r.state}`);
+      return;
+    }
+    case "gate": {
+      try {
+        // Exactly one operation: a decision, --record or --history. A mix could read as a decision.
+        const ops = [Boolean(v.history), Boolean(v.record), Boolean(pos[0] || v.target || v["target-sha"] || v.author)].filter(Boolean).length;
+        if (ops !== 1 || (v.history && (v.repo || v.pr)) || pos.length > 1 || (v.replay && !v.history)) {
+          throw new Error("rb gate takes one of: a review id with the pull request's values, --record with --repo --pr --head, or --history [--replay].");
+        }
+        if (v.history) {
+          const h = engine.gateHistory(Boolean(v.replay));
+          if (v.json) console.log(JSON.stringify(h, null, 2));
+          else {
+            for (const p of h.prs) {
+              console.log(`${p.repo} PR ${p.pr}: ${p.outcomes.map((o) => `${o.outcome} at ${o.head.slice(0, 12)}`).join(", ") || "no outcome recorded"}`);
+              for (const a of p.answers) console.log(`  ${a.at}  ${a.head.slice(0, 12)}  ${a.answer}  policy ${a.policy}  ${a.review}`);
+            }
+            console.log(
+              `\nUnder the current policy (${h.policy}${v.replay ? ", replayed" : ""}): ${h.counted} pull request(s) with a recorded outcome, ${h.passes} pass(es), ${h.false_passes} false pass(es).`,
+            );
+            if (!h.complete) console.log(`INCOMPLETE: these outcome lines could not be read, so the counts may be wrong: ${h.damaged.join(", ")}`);
+          }
+          return;
+        }
+        if (v.record) {
+          engine.gateOutcome(v.repo ?? "", v.pr ?? "", v.head ?? "", v.record as "merged" | "fixed" | "rejected");
+          console.log(`Recorded: PR ${v.pr} head ${v.head}: ${v.record}`);
+          return;
+        }
+        const r = engine.gate({ review_id: id(), repo: v.repo ?? "", pr: v.pr ?? "", target: v.target ?? "", target_sha: v["target-sha"] ?? "", head: v.head ?? "", author: v.author ?? "" });
+        console.log(v.json ? JSON.stringify(r, null, 2) : renderAnswer(r));
+        process.exitCode = gateExit(r);
+      } catch (err) {
+        console.error(`rb: ${(err as Error).message}`);
+        process.exitCode = 2;
+      }
       return;
     }
     case "rubrics": {

@@ -102,6 +102,7 @@ test("the tools are listed; sign-off is not one of them (people use rb signoff)"
     "review_cancel",
     "review_claim",
     "review_file",
+    "review_gate",
     "review_list",
     "review_pending",
     "review_post",

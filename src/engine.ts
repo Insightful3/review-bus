@@ -17,6 +17,8 @@ import { newReviewId, Store } from "./store.js";
 import { checkEffort, resolveModelEffort, reviewerLabel, type ReviewerSpec } from "./settings.js";
 import type { ArtifactRef, AuthorInfo, Decision, Finding, FindingResponse, InlineDoc, Review, ReviewRequest, ReviewerRun, ReviewState, Round } from "./types.js";
 import { inlineName, inlinePaths, isInline, writeInline } from "./inline.js";
+import { decide, gateFacts, history, readOutcomes, recordOutcome, type GateRecord, type GateRequest, type Outcome } from "./gate.js";
+import { FULL_COMMIT, plainRemote } from "./git.js";
 
 /** What review_submit and rb submit pass in: like ReviewRequest, but a document may come as text. */
 export type SubmitRequest = Omit<ReviewRequest, "artifact" | "related"> & {
@@ -272,6 +274,53 @@ export function decisionsOf(earlier: Review): { items: Decision[]; left_out: num
     rubrics.set(r.rubric, (rubrics.get(r.rubric) ?? false) || r.confidential);
   }
   return { items, left_out: all.length - items.length + (earlier.request.inherited_left_out ?? 0), rubrics: [...rubrics].map(([r, c]) => ({ rubric: r, confidential: c })) };
+}
+
+const filled = (x: unknown) => typeof x === "string" && x.trim() !== "";
+const isObj = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
+
+/**
+ * Whether a stored review has the shape the merge gate reads, down to each finding, reviewer and
+ * recorded answer. Valid JSON is not enough: a damaged field could hide a blocker or a false pass.
+ * Fields that older versions did not write (blocking flags on carried decisions, step 0 records)
+ * are allowed to be missing; the gate treats their absence conservatively itself.
+ */
+export function gateReadable(r: Review, id: string): boolean {
+  if (!isObj(r) || r.id !== id || !filled(r.state) || !filled(r.created_at) || !Array.isArray(r.rounds) || !Array.isArray(r.history) || !isObj(r.request) || !isObj(r.author)) return false;
+  // A sign-off settles blockers, so a damaged one must not pass for a person's decision.
+  if (r.signoff !== undefined && (!isObj(r.signoff) || !filled(r.signoff.by) || !filled(r.signoff.at) || Number.isNaN(Date.parse(r.signoff.at)) || !filled(r.signoff.from_state))) return false;
+  const gitReview = Boolean((r.request as ReviewRequest).artifact?.git);
+  for (const rd of r.rounds) {
+    if (!isObj(rd) || !Array.isArray(rd.findings) || !Array.isArray(rd.reviewers) || !isObj(rd.snapshot) || !filled(rd.snapshot.kind)) return false;
+    // A git round must still say which commit it reviewed (a git review with no change may fall back to pages).
+    if (rd.snapshot.kind === "git" || (gitReview && rd.snapshot.kind !== "pages")) {
+      const g = rd.snapshot.git;
+      if (!isObj(g) || !filled(g.head_sha) || !filled(g.base_sha)) return false;
+    }
+    for (const f of rd.findings) {
+      if (!isObj(f) || !filled(f.finding_id) || typeof f.blocking !== "boolean") return false;
+      if (f.response !== null && f.response !== undefined && (!isObj(f.response) || !["accepted", "rejected", "deferred"].includes(f.response.status as string))) return false;
+    }
+    for (const run of rd.reviewers) if (!isObj(run) || !filled(run.status) || !filled(run.vendor) || !filled(run.adapter)) return false;
+  }
+  for (const g of r.gate ?? []) {
+    const f = isObj(g) ? g.facts : null;
+    const finite = (x: unknown) => typeof x === "number" && Number.isFinite(x) && x >= 0;
+    const track = isObj(f) ? f.track : null;
+    const factsOk =
+      isObj(f) && Array.isArray(f.stops) && f.stops.every((x) => typeof x === "string") && Array.isArray(f.paths) && f.paths.every((x) => typeof x === "string") &&
+      filled(f.rubric) && isObj(f.lock_jumps) && Object.values(f.lock_jumps).every((x) => typeof x === "boolean") &&
+      isObj(track) && finite(track.n) && finite(track.approved) && finite(track.blocking_per_round) && (track.approved as number) <= (track.n as number) &&
+      ["lines", "files", "reviewers", "rounds", "open_high"].every((k) => finite(f[k]));
+    if (
+      !isObj(g) || !factsOk || !filled(g.head) || !filled(g.pr) || !filled(g.repo) || !/^[0-9a-f]{16}$/.test(String(g.policy_hash)) ||
+      (g.answer !== "pass" && g.answer !== "person") || !filled(g.at) || Number.isNaN(Date.parse(g.at))
+    ) {
+      return false;
+    }
+  }
+  if (r.gate !== undefined && !Array.isArray(r.gate)) return false;
+  return true;
 }
 
 export class Engine {
@@ -843,6 +892,73 @@ export class Engine {
   }
 
   /** A person approves a review that awaits sign-off or was escalated. */
+  /** Where the owner records what really happened to pull requests (shadow mode). */
+  private get outcomesFile(): string {
+    return path.join(this.store.root, "gate-outcomes.jsonl");
+  }
+
+  /**
+   * The merge gate for a pull request, with the values CI read from it. The answer, with the facts
+   * it was computed from, is recorded in the review. The gate's settings are read again from the
+   * config file, so a tuned policy applies without a restart.
+   */
+  gate(input: GateRequest): GateRecord {
+    for (const [k, v] of Object.entries(input)) if (typeof v !== "string" || !v.trim()) throw new Error(`The gate needs ${k}.`);
+    // Only the address without a user, password or query is ever stored or printed.
+    const repo = plainRemote(input.repo);
+    if (!repo) throw new Error("The gate needs a repository address.");
+    const req = { ...input, repo };
+    const config = this.currentConfig().gate;
+    const review = this.get(req.review_id);
+    const { reviews, unreadable } = this.gateScan();
+    const facts = gateFacts(req, review, reviews, (id) => this.store.dir(id), unreadable);
+    const record: GateRecord = { at: now(), repo, pr: req.pr, target: req.target, target_sha: req.target_sha, head: req.head, author: req.author, facts, ...decide(facts, config), policy: config };
+    this.store.update(req.review_id, (r) => {
+      r.gate = [...(r.gate ?? []), record];
+      r.history.push({ at: record.at, event: "gate", detail: `${record.mode} ${record.answer}, score ${record.score}, PR ${record.pr} head ${record.head.slice(0, 12)}` });
+    });
+    return record;
+  }
+
+  /**
+   * Every review in the store for the gate, and the review folders that could not be read: the gate
+   * cannot rule out that one of those belongs to the pull request.
+   */
+  private gateScan(): { reviews: Review[]; unreadable: string[] } {
+    const reviews: Review[] = [];
+    const unreadable: string[] = [];
+    if (!existsSync(this.store.root)) return { reviews, unreadable };
+    for (const d of readdirSync(this.store.root).filter((x) => /^rv_[0-9a-z]{26}$/.test(x))) {
+      try {
+        const r = this.store.load(d);
+        // Valid JSON is not enough: a review the gate reads must have the shape it reads.
+        if (gateReadable(r, d)) reviews.push(r);
+        else unreadable.push(d);
+      } catch {
+        unreadable.push(d);
+      }
+    }
+    return { reviews, unreadable };
+  }
+
+  /** The owner's record of what happened to a pull request: merged, fixed (it needed changes) or rejected. */
+  gateOutcome(repo: string, pr: string, head: string, outcome: Outcome): void {
+    if (!["merged", "fixed", "rejected"].includes(outcome)) throw new Error("The outcome is merged, fixed or rejected.");
+    for (const [k, v] of Object.entries({ repo, pr, head })) if (!v?.trim()) throw new Error(`Recording an outcome needs ${k}.`);
+    // The full commit id: answers are stored with it, and a shortened id would match none of them.
+    if (!FULL_COMMIT.test(head)) throw new Error(`--head must be the full commit id (40 or 64 hex characters), not ${head}.`);
+    const plain = plainRemote(repo);
+    if (!plain) throw new Error("Recording an outcome needs a repository address.");
+    mkdirSync(this.store.root, { recursive: true });
+    recordOutcome(this.outcomesFile, { at: now(), repo: plain, pr, head, outcome });
+  }
+
+  /** Recorded answers next to recorded outcomes, and the promotion counts under the current policy. */
+  gateHistory(replay: boolean) {
+    const { reviews, unreadable } = this.gateScan();
+    return history(reviews, readOutcomes(this.outcomesFile), this.currentConfig().gate, replay, unreadable);
+  }
+
   signoff(id: string, by: string, note: string): Review {
     if (!by.trim()) throw new Error("Sign-off needs the person's name in by.");
     this.get(id);

@@ -441,6 +441,44 @@ rv_<id>/
     pages/         screenshots and page text (pages)
 ```
 
+## Merge gate (shadow mode)
+
+`rb gate` says whether a reviewed pull request may merge without a person: `pass` or `person`, a score from 0 to 100 and the reason behind each part. It never merges and calls no Git host; a CI job or an agent acts on the answer. The design, with its reasoning, is in TASKS.md (v0.6 design). It starts in shadow mode: it answers what it would do, records the answer, and exits 3 whatever the answer, so a shadow run can never be read as permission to merge.
+
+CI passes the values it read from the pull request itself, in a clone on the machine where the reviews are:
+
+```bash
+rb gate <review_id> --repo <remote URL> --pr <number> --target main --target-sha <sha> --head <sha> --author anthropic
+```
+
+`--target-sha` is the target branch's commit as CI sees it: the gate computes the pull request's range from it, never from the clone's own branches, which may be stale. `--author` is the vendor of the agent that pushed the head, from the pipeline's own records. Errors exit 2. A repository address is stored and shown without any user, password or query. The MCP tool `review_gate` takes the same values; an answer an agent passes on is not proof for CI.
+
+**Hard stops** send a change to a person whatever its score: a review that is not approved or was a draft; a review of anything but exactly this pull request (mode `base` against the same target branch, or mode `commit` for a one-commit pull request, with the same base, head and patch); a review in the store that cannot be read; fewer than two approving reviewers with a known vendor, from two vendors other than the author's, or an author vendor that was declared or differs from CI's; a blocking or over-limit finding that was deferred, rejected, never answered (over the limit), or accepted without a completed later round that re-reviewed the fix, in any review of the pull request's commits or the reviews they follow, unless a person signed off; a binary file, a cut diff, a submodule or `.gitmodules` change, or a file name that is not valid UTF-8; a lock file whose summary is incomplete, or with a downgrade, a swapped source, a package that newly runs code, or anything besides versions, sources and checksums changed; CI, deploy and migration paths (and `gate.always_person`); a path rule with risk 100; a rubric not in `gate.rubrics` (default `code`); and reviews made before 0.6.
+
+**The score** is the weighted average of review evidence (40), change scope (20), blast radius (25) and the author's track record in the same repository (15, shrinking while there are fewer than 10 earlier reviews), compared with `gate.threshold` (75). The formulas are in TASKS.md.
+
+```json
+"gate": {
+  "mode": "shadow",
+  "threshold": 75,
+  "weights": { "evidence": 40, "scope": 20, "blast_radius": 25, "track_record": 15 },
+  "rubrics": ["code"],
+  "always_person": ["src/billing/"],
+  "path_rules": [{ "pattern": "src/auth/**", "risk": 80 }],
+  "criteria": [{ "name": "small", "weight": 10, "size": [{ "max_lines": 100, "score": 100 }, { "max_lines": 400, "score": 50 }] }]
+}
+```
+
+Record what really happened to each pull request, then compare:
+
+```bash
+rb gate --record merged --repo <remote URL> --pr <number> --head <sha>
+rb gate --history
+rb gate --history --replay
+```
+
+`--record` takes `merged`, `fixed` (it needed changes a person asked for) or `rejected`. `--history` lists every answer next to the outcomes and counts, under the current settings, the pull requests with an outcome, the passes and the false passes (a pass on a pull request that was then fixed or rejected); `--replay` recomputes the recorded answers under the current settings first. Switch to `"mode": "enforce"` (exit 0 pass, 1 person) only once that history shows enough passes and no false pass, and only where the review store, the config and the gate's CI job are out of the authoring agents' reach (TASKS.md, Trust).
+
 ## Security and privacy
 
 - Reviewers are read-only and can read only their review folder. Codex runs under a permission profile that allows reading the round folder and the system paths common tools need, and denies everything else: the rest of your home folder, other reviews, its own login token and the temp folders. It also runs without your Codex config's MCP servers, ChatGPT apps, plugins, hooks, browser or computer use, or web access. Claude runs with `--restricted`, which confines its Read, Grep and Glob tools to the review folder. On Linux the profile also allows reading the folder of Codex's own program, because its sandbox (bwrap) starts that program again; review-bus finds it from the `codex` command (for an npm install, the platform package's `vendor/<target>` folder), and opens nothing else of your home folder. Codex permission profiles are beta, so after upgrading Codex (or Node, on Linux) run `npm run check:isolation` in a clone of this repository (`npm ci --ignore-scripts` first; the script is not in the npm package): it checks with canary files, for each Codex command your config's reviewers use, that a reviewer can read its folder and nothing private, and says so plainly when the review folder itself cannot be read.
