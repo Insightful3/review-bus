@@ -4,9 +4,10 @@
 
 The merge gate, in shadow mode (TASKS, v0.6 design): `rb gate` and the MCP tool `review_gate` say whether a reviewed pull request may merge without a person, and git reviews record what the gate needs.
 
-- `rb gate <review_id> --repo --pr --target --head --author`: hard stops first (a review that is not of exactly this pull request, fewer than two approving reviewers from two other vendors, an open or deferred blocker anywhere in the pull request's reviews, anything reviewers were not shown, lock file risks, CI and deploy paths, and more), then a weighted score against a threshold of 75. Every answer is recorded in the review with the facts it was computed from. Shadow mode (the default) exits 3 whatever the answer; enforce mode exits 0 for pass and 1 for a person.
+- `rb gate <review_id> --repo --pr --target --head --author`: hard stops first (a review that is not of exactly this pull request, no approving reviewer from another vendor than the author's, an open or deferred blocker anywhere in the pull request's reviews, anything reviewers were not shown, lock file risks, CI and deploy paths, and more), then a weighted score against a threshold of 75. Every answer is recorded in the review with the facts it was computed from. Shadow mode (the default) exits 3 whatever the answer; enforce mode exits 0 for pass and 1 for a person.
 - `rb gate --record merged|fixed|rejected` notes what happened to a pull request; `rb gate --history [--replay]` compares answers with outcomes and counts passes and false passes under the current settings.
 - The `gate` section of the config: mode, threshold, weights, gated rubrics, extra always-person paths, packages that always need a person (`always_person_packages`), path risks and own criteria.
+- One approving reviewer from another vendor is enough by default and scores less than two; `gate.min_reviewers` asks for more.
 - A changed package in a lock file counts as 10 lines of the change's size, in place of the lock file's own generated lines.
 
 - Fixed: in mode `commit`, `head_sha` recorded the checked-out HEAD instead of the commit that was reviewed.

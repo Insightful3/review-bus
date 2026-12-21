@@ -310,6 +310,8 @@ export function gateReadable(r: Review, id: string): boolean {
     const factsOk =
       isObj(f) && Array.isArray(f.stops) && f.stops.every((x) => typeof x === "string") && Array.isArray(f.paths) && f.paths.every((x) => typeof x === "string") &&
       filled(f.rubric) && isObj(f.lock_jumps) && Object.values(f.lock_jumps).every((x) => typeof x === "boolean") &&
+      // Only an answer from before min_reviewers (its saved policy says so) may lack the vendor count: it has a stop of its own instead.
+      ((f.reviewer_vendors === undefined && isObj(g.policy) && !("min_reviewers" in g.policy)) || (Number.isSafeInteger(f.reviewer_vendors) && (f.reviewer_vendors as number) >= Math.min(1, f.reviewers as number) && (f.reviewer_vendors as number) <= (f.reviewers as number))) &&
       // The first 0.6 builds recorded neither of the two; one without the other is damage.
       ((f.lock_packages === undefined && f.packages === undefined) ||
         (isObj(f.lock_packages) && Object.values(f.lock_packages).every((x) => Array.isArray(x) && x.every((n) => typeof n === "string")) && packagesOk(f))) &&
@@ -966,7 +968,7 @@ export class Engine {
     recordOutcome(this.outcomesFile, { at: now(), repo: plain, pr, head, outcome });
   }
 
-  /** Recorded answers next to recorded outcomes, and the promotion counts under the current policy. */
+  /** Recorded answers next to recorded outcomes, and the counts of passes and false passes under the current policy. */
   gateHistory(replay: boolean) {
     const { reviews, unreadable } = this.gateScan();
     return history(reviews, readOutcomes(this.outcomesFile), this.currentConfig().gate, replay, unreadable);

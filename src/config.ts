@@ -122,6 +122,8 @@ const Config = z.object({
         })
         .default({ evidence: 40, scope: 20, blast_radius: 25, track_record: 15 }),
       rubrics: z.array(z.string()).default(["code"]),
+      // Approving reviewers from another vendor than the author's that a pass needs. With 2 or more, from at least two vendors.
+      min_reviewers: z.number().int().min(1).default(1),
       // Added to the built-in always-person paths (CI and deploy files, migrations).
       always_person: z.array(z.string()).default([]),
       // Packages that always need a person, by name as the lock file has it (payments, sign-in): "laravel/fortify", "@paddle/*".
@@ -144,6 +146,7 @@ const Config = z.object({
       threshold: 75,
       weights: { evidence: 40, scope: 20, blast_radius: 25, track_record: 15 },
       rubrics: ["code"],
+      min_reviewers: 1,
       always_person: [],
       always_person_packages: [],
       path_rules: [],

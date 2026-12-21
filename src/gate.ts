@@ -43,6 +43,8 @@ export interface GateFacts {
   packages?: number;
   /** The last round's counting reviewers, the number of rounds, open advisory findings rated high. */
   reviewers: number;
+  /** How many vendors those reviewers are from. Answers from the first 0.6 builds lack it. */
+  reviewer_vendors?: number;
   rounds: number;
   open_high: number;
   /** Earlier closed reviews by the same author in the same repository, closed before this one started. */
@@ -277,7 +279,7 @@ export function gateFacts(req: GateRequest, review: Review, all: Review[], revie
   const lockPackages: Record<string, string[]> = {};
   const round = review.rounds.at(-1);
   const g = round?.snapshot.git;
-  const facts: GateFacts = { stops, rubric: review.request.rubric, paths: [], lock_jumps: {}, lines: 0, files: 0, lock_packages: lockPackages, packages: 0, reviewers: 0, rounds: review.rounds.length, open_high: 0, track: { n: 0, approved: 0, blocking_per_round: 0 } };
+  const facts: GateFacts = { stops, rubric: review.request.rubric, paths: [], lock_jumps: {}, lines: 0, files: 0, lock_packages: lockPackages, packages: 0, reviewers: 0, reviewer_vendors: 0, rounds: review.rounds.length, open_high: 0, track: { n: 0, approved: 0, blocking_per_round: 0 } };
   if (!round || !g) {
     stops.push("the review is not of a git change");
     return facts;
@@ -317,7 +319,7 @@ export function gateFacts(req: GateRequest, review: Review, all: Review[], revie
     }
   }
 
-  // 3. Reviewers: at least two headless reviewers from two vendors, none the author's, all approving.
+  // 3. Reviewers: headless ones, none from the author's vendor, all approving. How many are needed is policy (decide).
   const runs = round.reviewers;
   if (runs.some((r) => r.status !== "done" || r.verdict !== "approve")) stops.push("not every reviewer of the last round approved");
   const KNOWN = ["anthropic", "openai", "google"];
@@ -327,10 +329,9 @@ export function gateFacts(req: GateRequest, review: Review, all: Review[], revie
   // A reviewer counts only with a known vendor: "other" (a command adapter without one) proves no independence.
   // Headless adapters only, by name: a missing or unknown adapter (a damaged record) does not count.
   const counting = runs.filter((r) => ["codex", "codex-review", "claude", "agy", "command"].includes(r.adapter) && r.status === "done" && r.verdict === "approve" && ["anthropic", "openai", "google"].includes(r.vendor));
-  facts.reviewers = counting.length;
-  const vendors = new Set(counting.map((r) => r.vendor));
-  if (counting.length < 2) stops.push(`the last round had ${counting.length} approving reviewer(s) that count; at least two are needed`);
-  if (vendors.size < 2) stops.push("the reviewers were not from at least two vendors");
+  // By name: a reviewer listed twice in default_reviewers is one reviewer.
+  facts.reviewers = new Set(counting.map((r) => r.name)).size;
+  facts.reviewer_vendors = new Set(counting.map((r) => r.vendor)).size;
 
   // 4. The author, as CI knows it.
   const a = review.author;
@@ -428,6 +429,10 @@ const round1 = (x: number) => Math.round(x * 10) / 10;
 export function decide(facts: GateFacts, config: GateConfig): GateAnswer {
   const stops = [...facts.stops];
   if (!config.rubrics.includes(facts.rubric)) stops.push(`the rubric ${facts.rubric} is not on the gate's list (${config.rubrics.join(", ")})`);
+  if (facts.reviewers < config.min_reviewers) stops.push(`the last round had ${facts.reviewers} approving reviewer(s) that count; at least ${config.min_reviewers} needed (gate.min_reviewers)`);
+  // The first 0.6 builds recorded a stop of their own when there were not two vendors.
+  const vendors = facts.reviewer_vendors ?? facts.reviewers;
+  if (config.min_reviewers >= 2 && vendors < 2) stops.push("the reviewers were not from at least two vendors");
   const always = [...ALWAYS_PERSON, ...config.always_person];
   // An answer from before the packages were recorded can be replayed only when it had no lock file.
   if (!facts.lock_packages && facts.paths.some((p) => LOCKFILE.test(p))) stops.push("the answer was recorded without the lock files' packages, so this policy cannot be checked against it");
@@ -460,7 +465,9 @@ export function decide(facts: GateFacts, config: GateConfig): GateAnswer {
   }
 
   const w = config.weights;
-  const evidence = Math.max(0, 100 - (facts.reviewers === 2 ? 10 : 0) - 15 * Math.max(0, facts.rounds - 1) - Math.min(30, 10 * facts.open_high));
+  // A second reviewer adds evidence only when it is from another vendor.
+  const few = vendors < 2 ? 20 : facts.reviewers === 2 ? 10 : 0;
+  const evidence = Math.max(0, 100 - few - 15 * Math.max(0, facts.rounds - 1) - Math.min(30, 10 * facts.open_high));
   const size = facts.lines + LINES_PER_PACKAGE * packages;
   const scopeBase = size <= 50 ? 100 : size <= 200 ? 85 : size <= 500 ? 60 : size <= 1000 ? 35 : 10;
   const scope = Math.max(0, scopeBase - (facts.files > 15 ? 10 : 0));
@@ -469,7 +476,7 @@ export function decide(facts: GateFacts, config: GateConfig): GateAnswer {
   const trackScore = t.n < 10 ? 50 : Math.max(0, Math.min(100, (100 * t.approved) / t.n - 5 * t.blocking_per_round));
   const trackWeight = (w.track_record * Math.min(t.n, 10)) / 10;
   const criteria: GateAnswer["criteria"] = [
-    { name: "review evidence", score: evidence, weight: w.evidence, reasons: `${facts.reviewers} reviewer(s), ${facts.rounds} round(s), ${facts.open_high} open advisory finding(s) rated high` },
+    { name: "review evidence", score: evidence, weight: w.evidence, reasons: `${facts.reviewers} reviewer(s) from ${vendors} vendor(s), ${facts.rounds} round(s), ${facts.open_high} open advisory finding(s) rated high` },
     { name: "change scope", score: scope, weight: w.scope, reasons: `${facts.lines} line(s) in ${facts.files} file(s)${packages ? `, and ${packages} package(s) in lock files at ${LINES_PER_PACKAGE} lines each` : ""}` },
     { name: "blast radius", score: blast, weight: w.blast_radius, reasons: riskReasons.join("; ") || "no paths" },
     { name: "author track record", score: trackScore, weight: trackWeight, reasons: t.n < 10 ? `${t.n} earlier review(s), fewer than 10: neutral` : `${t.approved} of ${t.n} earlier reviews approved, ${round1(t.blocking_per_round)} blocking finding(s) per round` },
@@ -570,7 +577,7 @@ export function readOutcomes(file: string): { records: OutcomeRecord[]; damaged:
 
 /**
  * Shadow history per pull request: every recorded answer (recomputed under the current policy with
- * replay) next to the outcomes recorded for the same head, and the promotion counts under the
+ * replay) next to the outcomes recorded for the same head, and the pass counts under the
  * current policy. A pull request counts when an answer under this policy has an outcome for its
  * head; it passed when such an answer passed; a false pass is a pass whose head was then fixed or
  * rejected, even if a later head merged. Damaged outcome lines make the counts incomplete.

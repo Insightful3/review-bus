@@ -16,7 +16,7 @@ import type { Review } from "../src/types.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 type Policy = Parameters<typeof decide>[1];
-const POLICY: Policy = { mode: "shadow", threshold: 75, weights: { evidence: 40, scope: 20, blast_radius: 25, track_record: 15 }, rubrics: ["code"], always_person: [], always_person_packages: [], path_rules: [], criteria: [] };
+const POLICY: Policy = { mode: "shadow", threshold: 75, weights: { evidence: 40, scope: 20, blast_radius: 25, track_record: 15 }, rubrics: ["code"], min_reviewers: 1, always_person: [], always_person_packages: [], path_rules: [], criteria: [] };
 const facts = (over: Partial<GateFacts> = {}): GateFacts => ({
   stops: [],
   rubric: "code",
@@ -27,6 +27,7 @@ const facts = (over: Partial<GateFacts> = {}): GateFacts => ({
   lock_packages: {},
   packages: 0,
   reviewers: 2,
+  reviewer_vendors: 2,
   rounds: 1,
   open_high: 0,
   track: { n: 4, approved: 4, blocking_per_round: 0 },
@@ -77,6 +78,29 @@ test("decide: the exact average is compared, not the rounded one; risk 100 anywh
   // A lock file the owner protects: a stop, not the built-in 50.
   assert.match(decide(facts({ paths: ["package-lock.json"] }), { ...POLICY, path_rules: [{ pattern: "package-lock.json", risk: 100 }] }).stops.join(), /package-lock\.json has risk 100/);
   assert.equal(decide(facts({ paths: ["package-lock.json"] }), { ...POLICY, path_rules: [{ pattern: "package-lock.json", risk: 80 }] }).criteria.find((c) => c.name === "blast radius")?.score, 20);
+});
+
+test("decide: one reviewer is enough by default and scores less; a second counts from another vendor; min_reviewers can ask for more", () => {
+  const one = { reviewers: 1, reviewer_vendors: 1 };
+  const answer = (over: Partial<GateFacts>, policy: Policy = POLICY) => {
+    const a = decide(facts(over), policy);
+    return [a.answer, a.score];
+  };
+  // A small code change, first round and second.
+  assert.deepEqual(answer(one), ["pass", 79.7]);
+  assert.deepEqual(answer({ ...one, rounds: 2 }), ["person", 73.1]);
+  // A lock file update of an author without a record: 5 packages, and 6.
+  const lock = (n: number) => ({ ...one, lines: 0, packages: n, paths: ["composer.lock"], lock_packages: { "composer.lock": Array.from({ length: n }, (_, i) => `acme/p${i}`) }, track: { n: 0, approved: 0, blocking_per_round: 0 } });
+  assert.deepEqual([answer(lock(5)), answer(lock(6))], [["pass", 75.9], ["person", 72.4]]);
+  const evidence = (reviewers: number, reviewer_vendors: number) => decide(facts({ reviewers, reviewer_vendors }), POLICY).criteria[0].score;
+  assert.deepEqual([evidence(1, 1), evidence(2, 1), evidence(3, 1), evidence(2, 2), evidence(3, 2)], [80, 80, 80, 90, 100]);
+
+  const stops = (over: Partial<GateFacts>, min_reviewers: number) => decide(facts(over), { ...POLICY, min_reviewers }).stops.join("\n");
+  assert.match(stops({ reviewers: 0, reviewer_vendors: 0 }, 1), /had 0 approving reviewer\(s\) that count; at least 1 needed/);
+  assert.match(stops(one, 2), /had 1 approving reviewer\(s\) that count; at least 2 needed/);
+  assert.match(stops({ reviewers: 2, reviewer_vendors: 1 }, 2), /not from at least two vendors/);
+  assert.equal(stops({}, 2), "");
+  assert.match(stops({}, 3), /at least 3 needed/);
 });
 
 test("decide: a package changed in a lock file counts as 10 lines; listed packages always need a person", () => {
@@ -271,13 +295,30 @@ test("gate: the review must be of exactly this pull request, by this author", as
   assert.match((await gate(both.json.review_id, repo, later)).json.stops.join("\n"), /the review compared with .*, the pull request starts at|the review was of one commit, the pull request has 2/);
 });
 
-test("gate: one reviewer, a draft, or an earlier deferred blocker of the same pull request sends it to a person", async () => {
+test("gate: reviewers that do not count, a draft, or an earlier deferred blocker of the same pull request", async () => {
   const { repo, head } = prRepo("evidence", { "src/app.js": "export const x = 5;\n" });
   // A reviewer without a known vendor proves no independence.
-  const other = await review(repo, { reviewers: ["reviewer_a", "unknown"] });
-  assert.match((await gate(other.review_id, repo, head)).json.stops.join("\n"), /had 1 approving reviewer\(s\) that count/);
-  const solo = await review(repo, { reviewers: ["solo"] });
-  assert.match((await gate(solo.review_id, repo, head)).json.stops.join("\n"), /had 1 approving reviewer\(s\) that count/);
+  const nobody = await review(repo, { reviewers: ["unknown"] });
+  assert.match((await gate(nobody.review_id, repo, head)).json.stops.join("\n"), /had 0 approving reviewer\(s\) that count/);
+  // One that counts is enough by default, whoever else approved; the author's own vendor still is not.
+  const two = path.join(tmp, "two.json");
+  writeFileSync(two, JSON.stringify({ ...JSON.parse(readFileSync(configFile, "utf8")), gate: { min_reviewers: 2 } }));
+  for (const reviewers of [["solo"], ["reviewer_a", "unknown"]]) {
+    const r = await review(repo, { reviewers });
+    const { json, text } = await gate(r.review_id, repo, head);
+    assert.deepEqual([json.answer, json.stops], ["pass", []], text);
+    assert.match(text, /review evidence: 80 x 40 +\(1 reviewer\(s\) from 1 vendor\(s\)/);
+    assert.match((await gate(r.review_id, repo, head, { author: "openai" })).json.stops.join("\n"), /a reviewer is from the author's vendor/);
+    const args = ["gate", r.review_id, "--repo", REMOTE, "--pr", "7", "--target", "main", "--target-sha", sh(repo, "rev-parse", "main").trim(), "--head", head, "--author", "anthropic"];
+    const strict = spawnSync(process.execPath, [path.join(ROOT, "dist/src/cli.js"), ...args], { env: { ...process.env, REVIEW_BUS_CONFIG: two }, encoding: "utf8" });
+    assert.match(strict.stdout, /would ask a person[\s\S]*had 1 approving reviewer\(s\) that count; at least 2 needed/);
+    // The same reviewer listed twice is still one.
+    const file = path.join(tmp, "reviews", r.review_id, "review.json");
+    const twice = JSON.parse(readFileSync(file, "utf8"));
+    twice.rounds.at(-1).reviewers.push(twice.rounds.at(-1).reviewers[0]);
+    writeFileSync(file, JSON.stringify(twice));
+    assert.match((await gate(r.review_id, repo, head)).text, /1 reviewer\(s\) from 1 vendor\(s\)/);
+  }
   const draft = await review(repo, { stage: "draft" });
   assert.match((await gate(draft.review_id, repo, head)).json.stops.join("\n"), /was a draft/);
 
@@ -564,9 +605,24 @@ test("second follow-up: a re-review must include the commit the blocker was rais
   assert.equal(without((r) => (r.gate = [{ ...answer, facts: {} }])), false);
   assert.equal(without((r) => (r.gate = [{ ...answer, facts: { ...facts(), lock_packages: { "composer.lock": [1] } } }])), false);
   // An answer from the first 0.6 builds has no packages at all: it stays readable and counts; half of them is damage.
-  const { lock_packages: _l, packages: _p, ...first } = facts();
-  assert.equal(without((r) => (r.gate = [{ ...answer, facts: first }])), true);
-  assert.equal(without((r) => (r.gate = [{ ...answer, facts: { ...first, packages: 0 } }])), false);
+  // Nor a vendor count, and its policy no min_reviewers.
+  const { lock_packages: _l, packages: _p, reviewer_vendors: _v, ...first } = facts();
+  const { min_reviewers: _m, always_person_packages: _a, ...firstPolicy } = POLICY;
+  const old = { ...answer, policy: firstPolicy, facts: first };
+  assert.equal(without((r) => (r.gate = [old])), true);
+  assert.equal(without((r) => (r.gate = [{ ...old, facts: { ...first, packages: 0 } }])), false);
+  // A newer answer without its vendor count is damaged: replay would take two reviewers of one vendor for two vendors.
+  assert.equal(without((r) => (r.gate = [{ ...old, policy: POLICY }])), false);
+  assert.equal(without((r) => (r.gate = [{ ...old, policy: undefined }])), false);
+  // The stops it recorded for too few reviewers or one vendor still hold when it is replayed, under either minimum.
+  for (const min_reviewers of [1, 2]) {
+    const replayed = (over: Partial<GateFacts>) => decide({ ...first, ...over }, { ...POLICY, min_reviewers }).answer;
+    assert.equal(replayed({}), "pass");
+    assert.equal(replayed({ reviewers: 1, stops: ["the last round had 1 approving reviewer(s) that count; at least two are needed"] }), "person");
+    assert.equal(replayed({ stops: ["the reviewers were not from at least two vendors"] }), "person");
+  }
+  // More vendors than reviewers, or none for a reviewer, is damage.
+  for (const reviewer_vendors of [0, 3, -1, 1.5]) assert.equal(without((r) => (r.gate = [{ ...answer, facts: { ...facts(), reviewer_vendors } }])), false);
   // An answer that could pass must name the packages of each lock file it covers, and its count must fit them.
   const locked = { ...facts(), lock_jumps: { "composer.lock": false }, lock_packages: { "composer.lock": ["acme/pay"] }, packages: 1 };
   assert.equal(without((r) => (r.gate = [{ ...answer, facts: locked }])), true);
