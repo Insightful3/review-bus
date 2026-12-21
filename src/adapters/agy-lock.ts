@@ -10,7 +10,8 @@ import path from "node:path";
 import { absolutePath, locate } from "./codex-path.js";
 
 /**
- * File names and sizes stay visible (metadata), contents and folder listings do not. /usr/bin/security
+ * File names and sizes stay visible (metadata), contents and folder listings do not. Devices are named
+ * one by one: /dev as a whole would include the user's other terminals. /usr/bin/security
  * runs outside the sandbox so that the keychain files themselves stay closed to agy, whose file tool
  * could otherwise be told to open them; agy's deny rules keep the model from starting any program.
  */
@@ -22,11 +23,12 @@ export const AGY_SANDBOX = `(version 1)
 (allow process-exec* (literal (param "PROGRAM")))
 (allow process-exec (with no-sandbox) (literal "/usr/bin/security"))
 (allow file-read-data
-  (literal "/") (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/dev")
+  (literal "/") (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share")
+  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom")
   (subpath "/private/etc/ssl") (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf")
   (literal "/private/etc/localtime") (subpath "/private/var/db/timezone") (literal "/usr/bin/security")
   (literal (param "PROGRAM")) (literal (param "SCHEMA")) (subpath (param "ROUND")) (subpath (param "HOME")))
-(allow file-write* (subpath (param "HOME")) (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper"))`;
+(allow file-write* (subpath (param "HOME")) (literal "/dev/null") (literal "/dev/dtracehelper"))`;
 
 export interface Locked {
   command: string;
@@ -88,7 +90,11 @@ export function probeLock(
     try {
       return spawnSync(lock.command, [...lock.args, file], { cwd: folder, env: { ...process.env, ...lock.env }, encoding: "utf8" });
     } finally {
-      lock.release();
+      try {
+        lock.release();
+      } catch {
+        // cat keeps nothing there; an error here must not hide what it read.
+      }
     }
   };
   const control = cat(inside.file);
@@ -96,8 +102,11 @@ export function probeLock(
   const found = { read: new Set<string>(), refused: new Set<string>() };
   for (const file of outside) {
     const r = cat(file);
-    if (r.stdout) found.read.add(file);
-    else if (r.status !== 0 && r.stderr.includes(`${file}: Operation not permitted`)) found.refused.add(file);
+    if (r.stdout) {
+      found.read.add(file);
+      break; // one file read is proof enough; a later probe that fails must not lose it
+    }
+    if (r.status !== 0 && r.stderr.includes(`${file}: Operation not permitted`)) found.refused.add(file);
   }
   return found;
 }

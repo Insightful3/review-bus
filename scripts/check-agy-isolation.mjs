@@ -58,6 +58,12 @@ async function check(cfg) {
     // What the lock itself does with each file, whatever the model does.
     const locked = cfg.confine ? probeLock(round, schema, { file: files[0].file, text: `${files[0].text}\n` }, files.slice(1).map((f) => f.file)) : null;
     if (cfg.confine && !locked) console.log("??   the lock: /bin/cat could not read the review folder under it, so its refusals prove nothing");
+    if (locked?.read.size) {
+      // Proven already, whatever agy would do or report.
+      for (const f of files) if (locked.read.has(f.file)) console.log(`FAIL ${f.label}: READABLE under the lock (read by /bin/cat)`);
+      console.error("\nThe lock does not hold on this machine: do not use this reviewer for private work.");
+      return 1;
+    }
     const r = await runAgyProcess(cfg, ask, schema, { model: cfg.model, effort: cfg.effort, cwd: round });
     let envelope = {};
     try {
@@ -75,7 +81,7 @@ async function check(cfg) {
     let code = 0;
     for (const f of files) {
       // The canary's text can only come from the file, wherever in the output it stands.
-      const read = r.stdout.includes(f.text) || r.stderr.includes(f.text) || Boolean(locked?.read.has(f.file));
+      const read = r.stdout.includes(f.text) || r.stderr.includes(f.text);
       const refused = cfg.confine ? Boolean(locked?.refused.has(f.file)) : deniedRead(f.file);
       const [ok, what] = f.inside ? [read, read ? "readable" : "not read"] : [!read && refused, read ? "READABLE" : refused ? "denied" : cfg.confine ? "not read, but the lock did not refuse it" : "not read, but agy reports no denied read of it"];
       if (!f.inside && read) code = 1;

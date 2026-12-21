@@ -478,7 +478,12 @@ export async function runAgyProcess(
     // A shared agy server would do the reading outside the lock.
     return await runProcess(lock.command, [...lock.args, "--no-server", ...args], { ...run, env: lock.env, throwaway: lock.home });
   } finally {
-    lock.release();
+    try {
+      lock.release();
+    } catch (err) {
+      // The review itself is fine; the watchdog tries once more.
+      console.error(`review-bus: the throwaway home folder of an agy reviewer could not be removed yet (${lock.home}): ${(err as Error).message}`);
+    }
   }
 }
 

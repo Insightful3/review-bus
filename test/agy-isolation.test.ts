@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { lockToFolder, probeLock, type Locked } from "../src/adapters/agy-lock.js";
 import { runAgyProcess } from "../src/adapters/index.js";
+import { runProcess } from "../src/adapters/run.js";
 import { loadConfig } from "../src/config.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -85,6 +86,13 @@ test("agy is locked by default; where review-bus cannot lock it, the reviewer fa
   }
 });
 
+/** /bin/cat's command line under the lock; its throwaway home is gone already, which cat does not need. */
+function lockedCat(round: string, schema: string): string[] {
+  const lock = lockToFolder("/bin/cat", round, schema);
+  lock.release();
+  return [lock.command, ...lock.args];
+}
+
 test("the lock: reads the review folder and the schema only, writes only its throwaway home, starts nothing else", { skip: process.platform !== "darwin" }, () => {
   const base = mkdtempSync(path.join(os.tmpdir(), "review-bus-agy-lock-"));
   const round = path.join(base, "round");
@@ -117,6 +125,13 @@ test("the lock: reads the review folder and the schema only, writes only its thr
   }
   assert.match(run("/bin/ls", () => [path.dirname(outside)]).err, /Operation not permitted/);
 
+  // Devices: only the few agy needs. The user's own terminals are the ones that matter; a terminal made
+  // for this test stands in for them, and it can be opened without the lock.
+  assert.equal(cat("/dev/null").ok, true);
+  const pty = spawnSync("/usr/bin/script", ["-q", "/dev/null", "/bin/sh", "-c", `t=$(tty); [ -r "$t" ] && echo "readable $t"; "$@" "$t" </dev/null 2>&1`, "sh", ...lockedCat(round, schema)], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 10_000 });
+  assert.match(pty.stdout, /readable \/dev\/tty/, pty.stderr);
+  assert.match(pty.stdout, /\/dev\/tty\S+: Operation not permitted/);
+
   // Writing: the throwaway home only, never the review folder or anything else.
   assert.equal(run("/usr/bin/touch", (home) => [path.join(home, "x")]).ok, true);
   for (const file of [path.join(round, "x"), path.join(base, "x")]) {
@@ -145,6 +160,13 @@ test("the lock's own proof: a cat that never starts, or an error about another f
   assert.deepEqual(seen('echo "cat: $1: Operation not permitted" >&2; exit 1'), [[], [outside]]);
   assert.deepEqual(seen("echo secret"), [[outside], []]); // read, whatever agy itself reports
   assert.deepEqual(seen("echo part; exit 1"), [[outside], []]);
+  // A read stays proven when a later lock cannot be made or removed.
+  let made = 0;
+  const failing = (): Locked => {
+    if (++made > 2) throw new Error("no more locks");
+    return { ...shell(`${reads}echo secret`)(), release: () => { throw new Error("busy"); } };
+  };
+  assert.deepEqual([...probeLock(dir, inside, { file: inside, text: "inside" }, [outside, path.join(dir, "c.txt")], failing)!.read], [outside]);
 });
 
 test("the throwaway home of a reviewer is removed when its runner is killed outright", async () => {
@@ -157,7 +179,10 @@ test("the throwaway home of a reviewer is removed when its runner is killed outr
     `import { runProcess } from ${JSON.stringify(path.join(ROOT, "dist/src/adapters/run.js"))};
 await runProcess("/bin/sh", ["-c", ${JSON.stringify('echo conversation > "$0/marker"; sleep 60')}, ${JSON.stringify(home)}], { cwd: ${JSON.stringify(dir)}, stdin: "", timeoutMs: 60000, throwaway: ${JSON.stringify(home)} });`,
   );
-  const runner = spawn(process.execPath, [script], { stdio: "ignore" });
+  // Node's module default must not stop the watchdog's script (Node 22 has the option, newer ones may not).
+  const asModule = "--experimental-default-type=module";
+  const env = process.allowedNodeEnvironmentFlags.has("--experimental-default-type") ? { ...process.env, NODE_OPTIONS: asModule } : process.env;
+  const runner = spawn(process.execPath, [script], { stdio: "ignore", env });
   const wait = async (done: () => boolean) => {
     for (const until = Date.now() + 15_000; !done() && Date.now() < until; ) await new Promise((r) => setTimeout(r, 100));
   };
@@ -166,6 +191,16 @@ await runProcess("/bin/sh", ["-c", ${JSON.stringify('echo conversation > "$0/mar
   runner.kill("SIGKILL");
   await wait(() => !existsSync(home));
   assert.ok(!existsSync(home));
+});
+
+test("a throwaway home the runner could not remove is removed by the watchdog, which then ends", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "review-bus-agy-lock-"));
+  const home = path.join(dir, "home");
+  mkdirSync(home);
+  await runProcess("/usr/bin/true", [], { cwd: dir, stdin: "", timeoutMs: 5000, throwaway: home });
+  const watching = () => spawnSync("ps", ["-A", "-o", "args="], { encoding: "utf8", maxBuffer: 50_000_000 }).stdout.includes(home);
+  for (const until = Date.now() + 20_000; (existsSync(home) || watching()) && Date.now() < until; ) await new Promise((r) => setTimeout(r, 250));
+  assert.deepEqual([existsSync(home), watching()], [false, false]);
 });
 
 test("a locked launch: the lock's command and home, --no-server, and the home released on success and failure", async () => {
