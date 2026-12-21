@@ -290,6 +290,8 @@ agy itself has no rule that closes everything but one folder: tested with agy 1.
 
 `rb check-agy` tests the lock on your machine with made-up files (one model call per different `agy` reviewer in the config): exit 0 means that every outside file was refused, 1 that one was read, 2 that it proved nothing. On Linux it also puts a made-up file in the place of agy's sign-in and checks that agy refuses to open it.
 
+**Before agy reviews private work, check its telemetry setting:** start `agy`, type `/config` and look for "Enable Telemetry". When it is on, Google collects usage data to improve Antigravity ([Google's settings page](https://antigravity.google/docs/settings?tab=cli)). The choice is saved with your Google account instead of in `settings.json`, and review-bus does not check or change it. Google says that it is always off for business accounts.
+
 `"confine": false` on the reviewer runs agy without the lock. Use it only where agy itself has no private files in reach: in a container, or with a wrapper of your own as `command`.
 
 The prompt, with the work under review, is written to `agy-prompt.md` in the round folder (readable by you only) and agy is told to read it: it never goes on agy's command line, where other users of the machine could see it. If Gemini tries a forbidden tool and gives no answer, the reviewer fails with the tool's name. agy does not report which model it used, so the result shows the requested model. Checked with agy 1.5.18 on a real proposal: 25 seconds, the planted price mismatch found.
