@@ -4,7 +4,9 @@ Have a second AI, from a different company, review your AI agent's work before y
 
 Your agent (Claude Code, Codex, the Claude desktop app, Antigravity or any MCP client) submits a document, a code change or web pages. Another model reviews a frozen copy read-only, against a rubric, and sends back findings. Every blocking finding must be fixed or answered (accepted, rejected with a reason, or deferred) before the review closes, and after at most 3 rounds a person decides. By default, a Claude agent's work goes to Codex and Codex's work goes to Claude. People can review too, from a web inbox or the `rb` command line.
 
-Status: 0.4. See `CHANGELOG.md` for what changed, `SPEC.md` for the design and `TASKS.md` for what is open.
+For pull requests there is also a merge gate: after the review, `rb gate` says whether a change could be merged without a person looking at it, and why. It starts in shadow mode, where it only records its answers so that you can compare them with your own decisions, and it never merges anything itself (see Merge gate).
+
+See `CHANGELOG.md` for what changed in each version, `SPEC.md` for the design and `TASKS.md` for what is open.
 
 ## Quick start
 
@@ -48,6 +50,7 @@ No config file is needed: without one, review-bus uses the settings in `review-b
 - At least one reviewer CLI, logged in:
   - [Codex CLI](https://github.com/openai/codex) (`npm install -g @openai/codex`, then `codex login`)
   - [Claude Code](https://claude.com/claude-code) (`claude`)
+  - [Antigravity CLI](https://antigravity.google/docs/cli) (`agy` 1.6.0 or newer), on macOS, or on Linux with `bwrap` (the `bubblewrap` package); see Antigravity as a reviewer
 - Google Chrome, for web page review (used headless through Playwright, so no extra browser download)
 - Optional: `pdftotext` (from poppler) for better PDF text; without it a built-in converter is used
 
@@ -111,6 +114,7 @@ The config is the file named in `REVIEW_BUS_CONFIG`, else `~/.review-bus/config.
 | `max_wait_with_progress_seconds` | Longest a call waits when the client shows progress, like Claude Code (default 900) |
 | `long_wait_clients` | MCP clients (names, or prefixes ending in `*`) that may wait as long as `max_wait_with_progress_seconds` without showing progress. Empty by default; add a client only once you know it does not time out a long tool call |
 | `policy` | `max_blocking` findings per round (5; a rubric can set its own), `max_rounds` (3) and `later_rounds` (`stricter`, the default, or `same`; see How findings block) |
+| `gate` | The merge gate: `mode` (default `shadow`), `threshold`, `weights`, `rubrics`, `min_reviewers`, `always_person`, `always_person_packages`, `path_rules` and `criteria`; see Merge gate |
 
 ## Connect an author agent
 
@@ -202,6 +206,7 @@ The loop the agent runs:
 | `review_post` | Send a pull reviewer's answer (or decline) with the token |
 | `review_release` | Give up a claim so someone else can take it |
 | `review_file` | Read a file of the claimed work (screenshots as images), for pull reviewers on another machine |
+| `review_gate` | Say whether a reviewed pull request could merge without a person: `pass` or `person`, with a score and the reasons (see Merge gate) |
 
 ### What to submit
 
@@ -285,7 +290,7 @@ It is held read-only by deny rules passed with `--settings`, which win over any 
 agy itself has no rule that closes everything but one folder: tested with agy 1.6.1 and made-up files, it could read the home folder, the temp folder and other reviews. So review-bus locks it from outside. It reads its program and the round folder, writes only to a throwaway home folder that is removed afterwards, and can start no other program. Your own agy settings, conversations and MCP servers are not seen either. This needs agy 1.6.0 or newer. agy can still search the web with Google.
 
 - **macOS:** the system's own sandbox (`sandbox-exec`). agy's sign-in comes from the macOS keychain (what `agy login` does), through the system's keychain tool.
-- **Linux:** `bwrap` (the `bubblewrap` package). Nothing but the files above exists for agy: no home folder, no `/proc`, no shell, no desktop session, none of your environment variables except proxy settings. A program that came with the work under review cannot be run either: a filter in the kernel (seccomp) keeps agy from starting any process. This works on x64 and arm64 processors. Its sign-in is a copy of the file agy keeps at `~/.gemini/antigravity-cli/antigravity-oauth-token-unified`; agy refuses to open that file for the model, cannot change or replace the copy, and review-bus empties it about three seconds after agy first read it (after 30 seconds where the temp folder keeps no access times). agy only keeps that file when it has no desktop keyring, so run `agy login` over SSH or as a user without a desktop session.
+- **Linux:** `bwrap` (the `bubblewrap` package). Nothing but the files above exists for agy: no home folder, no `/proc`, no shell, no desktop session, none of your environment variables except proxy settings. A program that came with the work under review cannot be run either: a filter in the kernel (seccomp) keeps agy from starting any process. This works on x64 and arm64 processors. Its sign-in is a copy of the file agy keeps at `~/.gemini/antigravity-cli/antigravity-oauth-token-unified`; agy refuses to open that file for the model, cannot change or replace the copy, and review-bus empties it about three seconds after agy first read it (after 30 seconds where the temp folder keeps no access times). agy only keeps that file when it has no desktop keyring, so sign in with the keyring out of reach: `env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY agy login`. Signing in over SSH alone may not be enough where the same user is also logged in to a desktop. Afterwards the file should exist.
 - **Anywhere else,** or where `bwrap` is missing or blocked, the reviewer fails and says why. Ubuntu 24.04 blocks `bwrap` until an administrator allows it, with an AppArmor profile for `/usr/bin/bwrap` or with `sysctl kernel.apparmor_restrict_unprivileged_userns=0`, which lifts that protection for every program.
 
 `rb check-agy` tests the lock on your machine with made-up files (one model call per different `agy` reviewer in the config): exit 0 means that every outside file was refused, 1 that one was read, 2 that it proved nothing. On Linux it also puts a made-up file in the place of agy's sign-in and checks that agy refuses to open it.
@@ -344,11 +349,12 @@ rb show <review_id>
 rb respond <review_id> r1.f1=accepted r1.f2=rejected:"Intentional, agreed with the client" --resubmit
 rb submit contract.docx --rubric contract-b2b --intent "Sign the agreement." --follows <earlier review_id>
 rb signoff <review_id> --by "Your Name"
+rb gate --history
 ```
 
 `rb post` asks for the claim token without showing it (scripts: `REVIEW_BUS_CLAIM_TOKEN`, or `--token-stdin`); it never takes the token as an argument, where it would land in shell history.
 
-More commands: `rb rubrics` lists every rubric you can name; `rb rubric-check <file or folder>` checks rubrics before you use them; `rb check-agy` tests the lock around an Antigravity reviewer; `rb pending`, `rb claim`, `rb post` and `rb release` are for pull reviewers; `rb serve` starts the HTTP server and inbox.
+More commands: `rb rubrics` lists every rubric you can name; `rb rubric-check <file or folder>` checks rubrics before you use them; `rb gate` answers whether a reviewed pull request could merge without a person (see Merge gate); `rb check-agy` tests the lock around an Antigravity reviewer; `rb pending`, `rb claim`, `rb post` and `rb release` are for pull reviewers; `rb serve` starts the HTTP server and inbox.
 
 `submit` and `respond --resubmit` wait for the reviewers and print the report (or stop once only pull reviewers are left); Ctrl-C cancels the review. Exit codes: 0 approved or awaiting sign-off, 2 changes requested, escalated or failed, 1 error. A person is the author, so no reviewer is skipped for being the same vendor. Run `rb --help` for all options.
 
@@ -455,7 +461,7 @@ rv_<id>/
     pages/         screenshots and page text (pages)
 ```
 
-## Merge gate (shadow mode)
+## Merge gate
 
 `rb gate` says whether a reviewed pull request may merge without a person: `pass` or `person`, a score from 0 to 100 and the reason behind each part. It never merges and calls no Git host; a CI job or an agent acts on the answer. The design, with its reasoning, is in TASKS.md (v0.6 design). It starts in shadow mode: it answers what it would do, records the answer, and exits 3 whatever the answer, so a shadow run can never be read as permission to merge.
 

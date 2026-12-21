@@ -114,7 +114,8 @@ From using review-bus on repositories that hold more than code (21 Dec 2026).
   - A change that touches such a path says so in the prompt, the result and `report.md` (that something was left out, and where), records it in the round's `coverage`, and is a hard stop of the merge gate that no setting lifts: otherwise a change could hide there.
   - To decide while building: whether the names of left-out files may be shown or only their number, what happens when the config changes between rounds, and what a review in mode `all` says about them.
   - Tests: `origin` removed or replaced, a second checkout and a worktree, a related PDF and a link to it, an unchanged submodule in the native Codex review, a rename out of a listed path, the same move as a deletion and an addition.
-- [ ] README, Antigravity on Linux: signing in over SSH is not always enough. Where the same user also has a desktop session, `agy login` can still reach its keyring. Seen to work: signing in with `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR` and `DISPLAY` unset. Not tested whether agy writes the file without that.
+- [x] README, Antigravity on Linux: signing in over SSH is not always enough. Where the same user also has a desktop session, `agy login` can still reach its keyring. Seen to work: signing in with `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR` and `DISPLAY` unset. Not tested whether agy writes the file without that.
+- [ ] The error for a missing agy sign-in on Linux (`src/adapters/agy-lock.ts`) still says only "over SSH": give the same command there.
 
 ## v0.6 design: merge gate (20 Dec 2026)
 
