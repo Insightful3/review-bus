@@ -39,7 +39,7 @@ Usage:
   rb gate --history [--replay]
   rb rubrics
   rb rubric-check <folder>
-  rb check-agy                         (can an Antigravity reviewer read outside its review folder? one model call)
+  rb check-agy                         (can an Antigravity reviewer read outside its review folder? one model call per agy reviewer)
   rb serve [--port 7777] [--host 127.0.0.1]
 
 Submit options:
@@ -221,7 +221,8 @@ async function main() {
   if (v.help) {
     console.log(USAGE);
     // For gate, never exit 0: a CI job reading 0 as "pass" must not get it from a help text.
-    if (cmd === "gate") process.exitCode = 2;
+    // For check-agy, 0 would mean that the lock was proven.
+    if (cmd === "gate" || cmd === "check-agy") process.exitCode = 2;
     return;
   }
   // Checking a rubric needs no config (a pack author may not have one).

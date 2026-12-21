@@ -475,17 +475,25 @@ export async function runAgyProcess(
   if (!cfg.confine) return runProcess(cfg.command, args, run);
   const lock = lockIt(cfg.command, opts.cwd, schemaFile);
   let ended: (() => void) | undefined;
+  let failure: Error | undefined;
+  const stop = new AbortController();
+  const signal = opts.signal ? AbortSignal.any([opts.signal, stop.signal]) : stop.signal;
   try {
-    ended = lock.started?.();
+    ended = lock.started?.((err) => {
+      failure = err;
+      stop.abort();
+    });
     // A shared agy server would do the reading outside the lock.
-    return await runProcess(lock.command, [...lock.args, "--no-server", ...args], { ...run, env: lock.env, throwaway: lock.home });
+    return await runProcess(lock.command, [...lock.args, "--no-server", ...args], { ...run, signal, env: lock.env, throwaway: lock.folder });
+  } catch (err) {
+    throw failure ? new Error(`agy was stopped, because its sign-in could not be taken back: ${failure.message}`) : err;
   } finally {
     ended?.();
     try {
       lock.release();
     } catch (err) {
       // The review itself is fine; the watchdog tries once more.
-      console.error(`review-bus: the throwaway home folder of an agy reviewer could not be removed yet (${lock.home}): ${(err as Error).message}`);
+      console.error(`review-bus: the throwaway home folder of an agy reviewer could not be removed yet (${lock.folder}): ${(err as Error).message}`);
     }
   }
 }

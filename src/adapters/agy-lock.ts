@@ -3,9 +3,9 @@
 // throwaway home folder, writes only in that home folder, and can start no other program.
 // macOS: sandbox-exec (the mechanism behind Codex's own macOS sandbox); its sign-in comes from the
 // keychain tool. Linux: bwrap, where nothing else exists at all; its sign-in is a copy of agy's own
-// file, removed again as soon as agy has read it. Checked with agy 1.6.1 and made-up files.
+// file, emptied as soon as agy has read it. Checked with agy 1.6.1 and made-up files.
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, ftruncateSync, futimesSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { absolutePath, locate } from "./codex-path.js";
@@ -37,11 +37,15 @@ export interface Locked {
   /** Goes before the program's own arguments. */
   args: string[];
   env: NodeJS.ProcessEnv;
-  /** The throwaway home folder, which holds agy's copy of the conversation until release removes it. */
+  /** What release removes: the throwaway home folder, with agy's copy of the conversation, and what the lock itself needs. */
+  folder: string;
+  /** The program's home folder, inside it. */
   home: string;
+  /** Linux: the copy of agy's sign-in, outside everything the program can write to. */
+  signIn?: string;
   release: () => void;
-  /** Called when the program starts; returns what to call when it has ended. */
-  started?: () => () => void;
+  /** Called when the program starts; returns what to call when it has ended. After failed, the program must be stopped. */
+  started?: (failed: (err: Error) => void) => () => void;
 }
 
 export interface Decoy {
@@ -69,19 +73,22 @@ export function lockToFolder(command: string, folder: string, schemaFile: string
   const program = locate(command, absolutePath(process.env.PATH ?? ""));
   if (!program) throw new Error(`agy was not found: ${command}`);
   // Real paths: the macOS sandbox compares them (/var is a link to /private/var).
-  const home = realpathSync(mkdtempSync(path.join(os.tmpdir(), "review-bus-locked-")));
-  const release = () => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  const folderToRemove = realpathSync(mkdtempSync(path.join(os.tmpdir(), "review-bus-locked-")));
+  const home = path.join(folderToRemove, "home");
+  const release = () => rmSync(folderToRemove, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   try {
-    mkdirSync(path.join(home, "tmp"));
+    mkdirSync(path.join(home, "tmp"), { recursive: true });
     const lock = platform === "darwin" ? macLock : linuxLock;
-    return { ...lock(realpathSync(program), folder, schemaFile, home, opts), home, release };
+    return { ...lock(realpathSync(program), folder, schemaFile, home, opts), folder: folderToRemove, home, release };
   } catch (err) {
     release();
     throw err;
   }
 }
 
-function macLock(program: string, folder: string, schemaFile: string, home: string): Omit<Locked, "home" | "release"> {
+type Built = Omit<Locked, "folder" | "home" | "release">;
+
+function macLock(program: string, folder: string, schemaFile: string, home: string): Built {
   // The keychain tool looks for the login keychain in the home folder. The link gives agy nothing:
   // the sandbox judges the folder it points to, which stays closed.
   mkdirSync(path.join(home, "Library"));
@@ -105,21 +112,23 @@ const KEPT_ENV = /^(HOME|TMPDIR|PATH|LC_ALL|https?_proxy|no_proxy|all_proxy)$/i;
  * desktop session (/run, D-Bus). The work under review may hold programs of its own: a seccomp filter
  * keeps agy from starting any process at all. The network stays: agy needs it.
  */
-function linuxLock(program: string, folder: string, schemaFile: string, home: string, { signIn = true, decoy }: LockOptions): Omit<Locked, "home" | "release"> {
+function linuxLock(program: string, folder: string, schemaFile: string, home: string, { signIn = true, decoy }: LockOptions): Built {
   // Ubuntu's AppArmor rules allow user namespaces to /usr/bin/bwrap by name, so that one comes first.
   const bwrap = existsSync("/usr/bin/bwrap") ? "/usr/bin/bwrap" : locate("bwrap", absolutePath(process.env.PATH ?? ""));
   if (!bwrap) throw new Error("review-bus locks an Antigravity reviewer to its review folder with bwrap, which was not found. Install the bubblewrap package.");
   const certificates = CERTIFICATES.find((f) => existsSync(f));
   if (!certificates) throw new Error(`no certificate bundle was found for agy (${CERTIFICATES.join(", ")})`);
   // The filter is handed over as an open file: sh opens it and becomes bwrap.
-  const filter = path.join(home, "tmp", "no-new-processes.bpf");
+  const filter = path.join(path.dirname(home), "no-new-processes.bpf");
   writeFileSync(filter, noNewProcesses());
-  const session = signIn ? copySignIn(home, { decoy }) : undefined;
+  const libs = libraries(program);
 
   const read = (from: string, to = from) => ["--ro-bind", realpathSync(from), to];
   const round = path.resolve(folder);
   const schema = path.resolve(schemaFile);
   const env: NodeJS.ProcessEnv = { HOME: home, TMPDIR: path.join(home, "tmp"), PATH: "/usr/bin", LC_ALL: "C.UTF-8" };
+  // Last, so that nothing that can fail or hang comes between the copy and the start.
+  const session = signIn ? copySignIn(home, { decoy }) : undefined;
   return {
     command: "/bin/sh",
     args: [
@@ -127,23 +136,26 @@ function linuxLock(program: string, folder: string, schemaFile: string, home: st
       ...["--unshare-all", "--share-net", "--die-with-parent", "--cap-drop", "ALL"],
       ...Object.keys(process.env).filter((k) => !KEPT_ENV.test(k)).flatMap((k) => ["--unsetenv", k]),
       ...["--dev", "/dev"],
-      ...libraries(program).flatMap((l) => read(l)),
+      ...libs.flatMap((l) => read(l)),
       ...read(certificates, CERTIFICATES[0]),
       ...["/etc/resolv.conf", "/etc/hosts"].filter((f) => existsSync(f)).flatMap((f) => read(f)),
       ...read(program),
       ...["--bind", home, home],
+      // On top of the home folder, as a mount of its own: the program cannot move, replace or link it.
+      ...(session ? ["--bind", session.copy, path.join(home, AGY_SIGN_IN)] : []),
       ...read(round),
       ...(schema.startsWith(round + path.sep) ? [] : read(schema)),
       ...["--chdir", round, "--", program],
     ],
     env,
-    started: session,
+    signIn: session?.copy,
+    started: session?.started,
   };
 }
 
 /** The shared libraries a program needs, as its own loader finds them; none for a static program. */
 function libraries(program: string): string[] {
-  const r = spawnSync("ldd", [program], { encoding: "utf8", env: { PATH: absolutePath(process.env.PATH ?? ""), LC_ALL: "C" } });
+  const r = spawnSync("ldd", [program], { encoding: "utf8", env: { PATH: absolutePath(process.env.PATH ?? ""), LC_ALL: "C" }, timeout: 10_000 });
   if (r.error) throw new Error(`ldd could not be run to find agy's libraries: ${r.error.message}`);
   return [...new Set([...r.stdout.matchAll(/(?:=>|^)\s*(\/\S+) \(0x/gm)].map((m) => m[1]))];
 }
@@ -156,48 +168,70 @@ const SIGN_IN_GRACE_MS = 3000;
 const SIGN_IN_LONGEST_MS = 30_000;
 
 /**
- * Gives agy a copy of its sign-in and takes it away again: agy reads it once at the start and keeps it
- * in memory. agy refuses to open that file for the model, so this is the second barrier, not the first.
- * Returns what to call when agy starts. With a decoy, that text takes the file's place instead, soon
- * after the first read, and decoy.placed says when: only then may the isolation check name the path.
+ * Gives agy a copy of its sign-in and empties it again: agy reads it once at the start and keeps it in
+ * memory. agy refuses to open that file for the model, so this is the second barrier, not the first.
+ * The copy lies next to the home folder, where the program cannot reach it, and only its contents are
+ * shown at agy's own path; this process never follows a path the program could have changed. agy
+ * cannot save a renewed sign-in there, and goes on without. With a decoy, that text takes the place of
+ * the contents, soon after the first read, and decoy.placed says when: only then may the isolation
+ * check name the path.
  */
-export function copySignIn(home: string, { decoy, graceMs = decoy ? 300 : SIGN_IN_GRACE_MS, longestMs = SIGN_IN_LONGEST_MS }: { decoy?: Decoy; graceMs?: number; longestMs?: number } = {}): () => () => void {
+export function copySignIn(
+  home: string,
+  { decoy, graceMs = decoy ? 300 : SIGN_IN_GRACE_MS, longestMs = SIGN_IN_LONGEST_MS }: { decoy?: Decoy; graceMs?: number; longestMs?: number } = {},
+): { copy: string; started: NonNullable<Locked["started"]> } {
   const source = path.join(os.homedir(), AGY_SIGN_IN);
   if (!existsSync(source)) {
     throw new Error(
       `agy's sign-in was not found (~/${AGY_SIGN_IN}). A locked reviewer cannot use the desktop keyring, only the file agy keeps where it has no keyring: run "agy login" over SSH, or as a user without a desktop session.`,
     );
   }
-  const file = path.join(home, AGY_SIGN_IN);
-  const both = [file, `${file}-session`];
-  mkdirSync(path.dirname(file), { recursive: true });
-  copyFileSync(source, file);
-  chmodSync(file, 0o600);
-  writeFileSync(both[1], "", { mode: 0o600 });
-  return () => {
+  // Where the copy is shown, and the empty file without which agy does not look for it.
+  const shown = path.join(home, AGY_SIGN_IN);
+  mkdirSync(path.dirname(shown), { recursive: true });
+  for (const f of [shown, `${shown}-session`]) writeFileSync(f, "", { mode: 0o600 });
+  const copy = path.join(path.dirname(home), "sign-in");
+  // Nobody may open it for writing, agy included when it saves a renewed sign-in; this process keeps
+  // the one it has open from creating it.
+  const fd = openSync(copy, "wx", 0o400);
+  try {
+    writeSync(fd, readFileSync(source));
     // An access time older than the change time is updated by the next read, on every file system that
     // keeps access times; where none are kept, the longest wait applies.
-    utimesSync(file, 1, new Date());
+    futimesSync(fd, 1, new Date());
+  } catch (err) {
+    closeSync(fd);
+    throw err;
+  }
+  const started: Locked["started"] = (failed) => {
     const start = Date.now();
     let readAt = 0;
+    let open = true;
+    const close = () => {
+      clearInterval(timer);
+      if (open) closeSync(fd);
+      open = false;
+    };
     const timer = setInterval(() => {
       try {
-        if (!readAt && existsSync(file) && statSync(file).atimeMs > 1000) readAt = Date.now();
-        // From then on in every round: agy writes the file again when it renews its sign-in.
-        if ((readAt && Date.now() - readAt > graceMs) || Date.now() - start > longestMs) {
-          if (decoy === undefined) for (const f of both) rmSync(f, { force: true });
-          else if (readFileSync(file, "utf8") !== decoy.text) {
-            writeFileSync(file, decoy.text);
-            decoy.placed();
-          }
+        if (!readAt && fstatSync(fd).atimeMs > 1000) readAt = Date.now();
+        if ((readAt && Date.now() - readAt >= graceMs) || Date.now() - start >= longestMs) {
+          ftruncateSync(fd); // the same file, so agy sees it change
+          if (decoy) writeSync(fd, decoy.text, 0);
+          close();
+          decoy?.placed();
         }
-      } catch {
-        // The home folder is being removed; the next round or release does the rest.
+      } catch (err) {
+        // Thrown from a timer it would end the whole process, other reviews included.
+        close();
+        failed(err as Error);
       }
     }, 100);
-    return () => clearInterval(timer);
+    return close;
   };
+  return { copy, started };
 }
+
 /**
  * Which outside files the lock itself lets through or refuses (in neither set: not proven), tested with
  * /bin/cat so that it does not depend on what a model tried. A refused file is one that cat may not
