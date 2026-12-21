@@ -22,6 +22,8 @@ const AdapterConfigIn = z.object({
   timeout_seconds: z.number().positive().optional(),
   model: z.string().nullable().default(null),
   effort: Effort.nullable().default(null),
+  // agy only: lock it to the review folder (macOS). false runs it with your own access to files.
+  confine: z.boolean().default(true),
   // Defaults from type: claude=anthropic, codex=openai, command=other.
   vendor: Vendor.optional(),
 });

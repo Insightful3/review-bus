@@ -11,21 +11,25 @@ export interface ProcResult {
 /**
  * Watchdog for one reviewer process group: checks every second whether the runner still exists. When
  * the runner is gone (killed, crashed: the watchdog is re-parented), it sends the group SIGTERM, then
- * SIGKILL after 5 s. It exits as soon as the group is gone. It ignores SIGINT and SIGHUP, which a
+ * SIGKILL after 5 s. It exits as soon as the group is gone. Given a folder (a reviewer's throwaway
+ * home), it stays until the runner has removed it, and removes it itself when the runner is gone. It ignores SIGINT and SIGHUP, which a
  * terminal sends to the runner's group on Ctrl-C or when it closes, so it outlives the runner.
  */
 const WATCHDOG = `
-const [runner, group] = process.argv.slice(1).map(Number);
+const { existsSync, rmSync } = require("node:fs");
+const [runner, group] = process.argv.slice(1, 3).map(Number);
+const folder = process.argv[3];
 process.on("SIGINT", () => {});
 process.on("SIGHUP", () => {});
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+const clean = () => { if (folder) try { rmSync(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {} };
 const tick = setInterval(() => {
-  if (!alive(-group)) process.exit(0);
   if (process.ppid !== runner || !alive(runner)) {
     clearInterval(tick);
+    if (!alive(-group)) { clean(); process.exit(0); }
     try { process.kill(-group, "SIGTERM"); } catch {}
-    setTimeout(() => { try { process.kill(-group, "SIGKILL"); } catch {} process.exit(0); }, 5000);
-  }
+    setTimeout(() => { try { process.kill(-group, "SIGKILL"); } catch {} setTimeout(() => { clean(); process.exit(0); }, folder ? 500 : 0); }, 5000);
+  } else if (!alive(-group) && !(folder && existsSync(folder))) process.exit(0);
 }, 1000);
 `;
 
@@ -38,7 +42,15 @@ const tick = setInterval(() => {
 export function runProcess(
   command: string,
   args: string[],
-  opts: { cwd: string; stdin: string; timeoutMs: number; env?: NodeJS.ProcessEnv; signal?: AbortSignal },
+  opts: {
+    cwd: string;
+    stdin: string;
+    timeoutMs: number;
+    env?: NodeJS.ProcessEnv;
+    signal?: AbortSignal;
+    /** Removed by the watchdog if the runner is killed before it can remove it itself. */
+    throwaway?: string;
+  },
 ): Promise<ProcResult> {
   return new Promise((resolve, reject) => {
     if (opts.signal?.aborted) {
@@ -54,7 +66,7 @@ export function runProcess(
     // A reviewer in its own process group would outlive a runner that is killed outright (SIGKILL,
     // a crash): nothing would stop it. A small watchdog in the runner's group stops it then.
     if (child.pid) {
-      spawn(process.execPath, ["-e", WATCHDOG, String(process.pid), String(child.pid)], { stdio: "ignore" })
+      spawn(process.execPath, ["-e", WATCHDOG, String(process.pid), String(child.pid), opts.throwaway ?? ""], { stdio: "ignore" })
         .on("error", () => {})
         .unref();
     }

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Antigravity reviewers are locked to their review folder on macOS.** Tested with made-up files, agy 1.6.1 could read the home folder, the temp folder and other reviews, so a document under review could have told it to. It now runs under the system's sandbox with a throwaway home folder: it reads the review folder and system files only, and starts no other program but the keychain tool that holds its sign-in. Needs agy 1.6.0 or newer.
+- On other systems, where that lock does not exist yet, an `agy` reviewer now fails with an explanation. `"confine": false` on the reviewer runs it as before, for a container or a wrapper of your own.
+- `npm run check:agy-isolation` tests the lock itself as well as agy's own answer.
+
 ## 0.6.0 (2026-12-21)
 
 The merge gate, in shadow mode (TASKS, v0.6 design): `rb gate` and the MCP tool `review_gate` say whether a reviewed pull request may merge without a person, and git reviews record what the gate needs.

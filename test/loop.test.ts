@@ -49,9 +49,9 @@ before(async () => {
       codex: { type: "codex", command: path.join(ROOT, "test/fake-codex.mjs"), timeout_seconds: 30 },
       claude: { type: "claude", command: path.join(ROOT, "test/fake-claude.mjs"), timeout_seconds: 30 },
       claude_err: { type: "claude", command: path.join(ROOT, "test/fake-claude.mjs"), args: ["--fake-mode=error"], timeout_seconds: 30 },
-      agy: { type: "agy", command: path.join(ROOT, "test/fake-agy.mjs"), timeout_seconds: 30 },
-      agy_denied: { type: "agy", command: path.join(ROOT, "test/fake-agy.mjs"), args: ["--fake-mode=denied"], timeout_seconds: 30 },
-      agy_err: { type: "agy", command: path.join(ROOT, "test/fake-agy.mjs"), args: ["--fake-mode=error"], timeout_seconds: 30 },
+      agy: { type: "agy", command: path.join(ROOT, "test/fake-agy.mjs"), confine: false, timeout_seconds: 30 },
+      agy_denied: { type: "agy", command: path.join(ROOT, "test/fake-agy.mjs"), confine: false, args: ["--fake-mode=denied"], timeout_seconds: 30 },
+      agy_err: { type: "agy", command: path.join(ROOT, "test/fake-agy.mjs"), confine: false, args: ["--fake-mode=error"], timeout_seconds: 30 },
     },
   };
   const configFile = path.join(tmp, "config.json");

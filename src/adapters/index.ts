@@ -4,7 +4,8 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import type { AdapterConfig } from "../config.js";
 import { ReviewerOutput, reviewerOutputJsonSchema } from "../spec/reviewer-output.js";
-import { describeFailure, runProcess } from "./run.js";
+import { describeFailure, runProcess, type ProcResult } from "./run.js";
+import { lockToFolder } from "./agy-lock.js";
 import { envWithoutGit } from "../env.js";
 import { absolutePath, CODEX_BASE_FILESYSTEM, codexReadProfile, locate } from "./codex-path.js";
 
@@ -447,7 +448,7 @@ async function runClaude(cfg: AdapterConfig, job: ReviewJob): Promise<RawResult>
  * user's own agy settings: no file writes, no shell commands, no MCP tools. Headless, a tool that
  * needs approval is refused anyway, but agy writes files in its default mode without asking (seen
  * with agy 1.5.18), and its plan mode returned no answer. Reading files in the round folder stays
- * allowed (the prompt, screenshots, the project copy).
+ * allowed (the prompt, screenshots, the project copy); agy-lock.ts closes everything outside it.
  */
 export const AGY_READ_ONLY = { permissions: { deny: ["write_file(/)", "command(regex:.*)", "mcp(*)"] } };
 /**
@@ -458,7 +459,30 @@ export const AGY_READ_ONLY = { permissions: { deny: ["write_file(/)", "command(r
 export const AGY_INSTRUCTION =
   "Your full instructions and the work to review are in the file agy-prompt.md in the current folder. Open it with your file viewing tool (do not run shell commands), follow it, and return only JSON matching the output schema.";
 
-/** agy's command line for a reviewer; scripts/check-agy-isolation.mjs uses the same one. */
+/**
+ * Runs agy as a reviewer: locked to the review folder unless the config says "confine": false.
+ * scripts/check-agy-isolation.mjs runs the same function.
+ */
+export async function runAgyProcess(
+  cfg: AdapterConfig,
+  instruction: string,
+  schemaFile: string,
+  opts: { model: string | null; effort: string | null; cwd: string; signal?: AbortSignal },
+  lockIt = lockToFolder,
+): Promise<ProcResult> {
+  const args = agyArgs(instruction, schemaFile, { ...opts, args: cfg.args });
+  const run = { cwd: opts.cwd, stdin: "", timeoutMs: cfg.timeout_seconds * 1000, signal: opts.signal };
+  if (!cfg.confine) return runProcess(cfg.command, args, run);
+  const lock = lockIt(cfg.command, opts.cwd, schemaFile);
+  try {
+    // A shared agy server would do the reading outside the lock.
+    return await runProcess(lock.command, [...lock.args, "--no-server", ...args], { ...run, env: lock.env, throwaway: lock.home });
+  } finally {
+    lock.release();
+  }
+}
+
+/** agy's command line for a reviewer. */
 export function agyArgs(instruction: string, schemaFile: string, opts: { model: string | null; effort: string | null; args: string[] }): string[] {
   return [
     "-p",
@@ -500,8 +524,7 @@ async function runAgy(cfg: AdapterConfig, job: ReviewJob): Promise<RawResult> {
   const schemaFile = path.join(job.outDir, `${job.reviewerName}.schema.json`);
   writeFileSync(schemaFile, JSON.stringify(job.schema ?? reviewerOutputJsonSchema()));
   writeFileSync(path.join(job.cwd, "agy-prompt.md"), job.prompt, { mode: 0o600 });
-  const args = agyArgs(AGY_INSTRUCTION, schemaFile, { model: job.model, effort: job.effort, args: cfg.args });
-  const r = await runProcess(cfg.command, args, { cwd: job.cwd, stdin: "", timeoutMs: cfg.timeout_seconds * 1000, signal: job.signal });
+  const r = await runAgyProcess(cfg, AGY_INSTRUCTION, schemaFile, job);
   writeFileSync(path.join(job.outDir, `${job.reviewerName}.out.json`), r.stdout);
   if (r.stderr.trim()) writeFileSync(path.join(job.outDir, `${job.reviewerName}.log.txt`), r.stderr);
   if (r.code !== 0 || r.timedOut) throw new Error(describeFailure("agy -p", r));
