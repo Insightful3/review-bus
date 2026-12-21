@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (2026-12-21)
 
 The merge gate, in shadow mode (TASKS, v0.6 design): `rb gate` and the MCP tool `review_gate` say whether a reviewed pull request may merge without a person, and git reviews record what the gate needs.
 
@@ -9,6 +9,8 @@ The merge gate, in shadow mode (TASKS, v0.6 design): `rb gate` and the MCP tool 
 - The `gate` section of the config: mode, threshold, weights, gated rubrics, extra always-person paths, packages that always need a person (`always_person_packages`), path risks and own criteria.
 - One approving reviewer from another vendor is enough by default and scores less than two; `gate.min_reviewers` asks for more.
 - A changed package in a lock file counts as 10 lines of the change's size, in place of the lock file's own generated lines.
+
+Also in this release:
 
 - Fixed: in mode `commit`, `head_sha` recorded the checked-out HEAD instead of the commit that was reviewed.
 - A git round records the repository's remote address (`remote_url`, with any user or password removed), both paths of a rename (`old_path`), changed submodule pointers (`submodule`), which files' diffs were left out of the prompt or cut by its size limit (`coverage`), and a record per changed lock file (`locks`): whether its summary was complete, whether anything besides versions, sources and checksums changed, and how many downgrades, major jumps, new packages, swapped sources and packages that newly run code it had, counted before any display limit.
