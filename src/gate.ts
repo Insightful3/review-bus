@@ -8,7 +8,7 @@ import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { Config } from "./config.js";
 import { containsCommit, FULL_COMMIT, plainRemote, pullRequestRange } from "./git.js";
-import { LOCKFILE } from "./lockfiles.js";
+import { clean, LOCKFILE } from "./lockfiles.js";
 import type { Review } from "./types.js";
 
 export type GateConfig = Config["gate"];
@@ -35,8 +35,12 @@ export interface GateFacts {
   paths: string[];
   /** Lock files and whether they have a major or 0.x minor jump (risk 70 instead of 50). */
   lock_jumps: Record<string, boolean>;
+  /** Changed lines, without those of completely summarised lock files, whose packages are counted instead. */
   lines: number;
   files: number;
+  /** Per lock file, the packages that changed (every name of each); and how many packages changed in the completely summarised ones. Answers from the first 0.6 builds have neither. */
+  lock_packages?: Record<string, string[]>;
+  packages?: number;
   /** The last round's counting reviewers, the number of rounds, open advisory findings rated high. */
   reviewers: number;
   rounds: number;
@@ -97,6 +101,8 @@ const BUILT_IN_RISK: { pattern: string; risk: number }[] = [
   { pattern: "**/*_test.*", risk: 0 },
 ];
 const DEFAULT_RISK = 30;
+/** What one package changed in a lock file counts for in the size of a change: its lines there are generated, nobody wrote them. */
+export const LINES_PER_PACKAGE = 10;
 
 /** A glob over a whole path: ** any folders, * within one name, ? one character; a trailing / means everything below. */
 export function globMatch(pattern: string, file: string): boolean {
@@ -268,9 +274,10 @@ export function approvedClean(r: Review): boolean {
  */
 export function gateFacts(req: GateRequest, review: Review, all: Review[], reviewDir: (id: string) => string, unreadable: string[] = []): GateFacts {
   const stops: string[] = [];
+  const lockPackages: Record<string, string[]> = {};
   const round = review.rounds.at(-1);
   const g = round?.snapshot.git;
-  const facts: GateFacts = { stops, rubric: review.request.rubric, paths: [], lock_jumps: {}, lines: 0, files: 0, reviewers: 0, rounds: review.rounds.length, open_high: 0, track: { n: 0, approved: 0, blocking_per_round: 0 } };
+  const facts: GateFacts = { stops, rubric: review.request.rubric, paths: [], lock_jumps: {}, lines: 0, files: 0, lock_packages: lockPackages, packages: 0, reviewers: 0, rounds: review.rounds.length, open_high: 0, track: { n: 0, approved: 0, blocking_per_round: 0 } };
   if (!round || !g) {
     stops.push("the review is not of a git change");
     return facts;
@@ -376,6 +383,18 @@ export function gateFacts(req: GateRequest, review: Review, all: Review[], revie
     if (m?.runs_code) stops.push(`${l.path}: ${m.runs_code} package(s) newly run code on install or load`);
     if (m?.order_unknown) stops.push(`${l.path}: ${m.order_unknown} version change(s) that cannot be ordered`);
     facts.lock_jumps[l.path] = Boolean(m && (m.major || m.zero_minor));
+    // Names are checked against the policy whatever the summary's state; only a complete summary's
+    // packages stand in for the file's lines (any other file keeps its lines, and is a stop above).
+    // Counts from a damaged record must not make the change look smaller.
+    const names = Array.isArray(l.packages) && l.packages.every((n) => typeof n === "string") ? l.packages : null;
+    if (names) lockPackages[l.path] = names;
+    const count = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
+    // Entries in the summary are about packages: with any, there is at least one name.
+    const listed = l.counts ? Object.values(l.counts).some((n) => n !== 0) : l.status !== "unchanged";
+    if (l.complete && names && count(l.packages_changed) && count(l.lines) && l.lines <= facts.lines && l.packages_changed <= names.length && (names.length > 0) === (l.packages_changed > 0) && (names.length > 0 || !listed)) {
+      facts.packages = (facts.packages ?? 0) + l.packages_changed;
+      facts.lines -= l.lines;
+    } else if (l.complete) stops.push(`${l.path}: the review has no usable record of which packages changed (damaged, or from an older review-bus)`);
   }
 
   // 7. Evidence and track record.
@@ -410,6 +429,17 @@ export function decide(facts: GateFacts, config: GateConfig): GateAnswer {
   const stops = [...facts.stops];
   if (!config.rubrics.includes(facts.rubric)) stops.push(`the rubric ${facts.rubric} is not on the gate's list (${config.rubrics.join(", ")})`);
   const always = [...ALWAYS_PERSON, ...config.always_person];
+  // An answer from before the packages were recorded can be replayed only when it had no lock file.
+  if (!facts.lock_packages && facts.paths.some((p) => LOCKFILE.test(p))) stops.push("the answer was recorded without the lock files' packages, so this policy cannot be checked against it");
+  const packages = facts.packages ?? 0;
+  for (const [file, names] of Object.entries(facts.lock_packages ?? {})) {
+    // Case does not tell packages apart. Names come from the file: cleaned before they are shown.
+    const hits = names.flatMap((n) => {
+      const rule = config.always_person_packages.find((p) => globMatch(p.toLowerCase(), n.toLowerCase()));
+      return rule ? [`${clean(n, 120)} (${rule})`] : [];
+    });
+    if (hits.length) stops.push(`${file} changes ${hits.length} package name(s) on the always-person list: ${hits.slice(0, 10).join(", ")}${hits.length > 10 ? ", ..." : ""}`);
+  }
   const risks = [...config.path_rules, ...BUILT_IN_RISK];
   let highest = 0;
   const riskReasons: string[] = [];
@@ -431,7 +461,8 @@ export function decide(facts: GateFacts, config: GateConfig): GateAnswer {
 
   const w = config.weights;
   const evidence = Math.max(0, 100 - (facts.reviewers === 2 ? 10 : 0) - 15 * Math.max(0, facts.rounds - 1) - Math.min(30, 10 * facts.open_high));
-  const scopeBase = facts.lines <= 50 ? 100 : facts.lines <= 200 ? 85 : facts.lines <= 500 ? 60 : facts.lines <= 1000 ? 35 : 10;
+  const size = facts.lines + LINES_PER_PACKAGE * packages;
+  const scopeBase = size <= 50 ? 100 : size <= 200 ? 85 : size <= 500 ? 60 : size <= 1000 ? 35 : 10;
   const scope = Math.max(0, scopeBase - (facts.files > 15 ? 10 : 0));
   const blast = 100 - highest;
   const t = facts.track;
@@ -439,7 +470,7 @@ export function decide(facts: GateFacts, config: GateConfig): GateAnswer {
   const trackWeight = (w.track_record * Math.min(t.n, 10)) / 10;
   const criteria: GateAnswer["criteria"] = [
     { name: "review evidence", score: evidence, weight: w.evidence, reasons: `${facts.reviewers} reviewer(s), ${facts.rounds} round(s), ${facts.open_high} open advisory finding(s) rated high` },
-    { name: "change scope", score: scope, weight: w.scope, reasons: `${facts.lines} line(s) in ${facts.files} file(s)` },
+    { name: "change scope", score: scope, weight: w.scope, reasons: `${facts.lines} line(s) in ${facts.files} file(s)${packages ? `, and ${packages} package(s) in lock files at ${LINES_PER_PACKAGE} lines each` : ""}` },
     { name: "blast radius", score: blast, weight: w.blast_radius, reasons: riskReasons.join("; ") || "no paths" },
     { name: "author track record", score: trackScore, weight: trackWeight, reasons: t.n < 10 ? `${t.n} earlier review(s), fewer than 10: neutral` : `${t.approved} of ${t.n} earlier reviews approved, ${round1(t.blocking_per_round)} blocking finding(s) per round` },
   ];
@@ -454,11 +485,11 @@ export function decide(facts: GateFacts, config: GateConfig): GateAnswer {
       }
     }
     if (c.size.length) {
-      const bracket = c.size.find((b) => facts.lines <= b.max_lines);
+      const bracket = c.size.find((b) => size <= b.max_lines);
       const s = bracket ? bracket.score : 0;
       if (s < score) {
         score = s;
-        why.splice(0, why.length, `${facts.lines} line(s): ${s}`);
+        why.splice(0, why.length, `size ${size}: ${s}`);
       }
     }
     criteria.push({ name: c.name, score, weight: c.weight, reasons: why.join("; ") || "no rule matched" });

@@ -45,6 +45,7 @@
     "test": "npm run build && node --test \"dist/test/*.test.js\"",
     "start": "node dist/src/server.js",
     "check:isolation": "npm run build && node scripts/check-isolation.mjs",
+    "check:agy-isolation": "npm run build && node scripts/check-agy-isolation.mjs",
     "prepack": "npm run build",
     "prepublishOnly": "npm test"
   },

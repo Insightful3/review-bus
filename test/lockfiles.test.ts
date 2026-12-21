@@ -282,6 +282,8 @@ test("records for the gate: counts and marks from the whole file, completeness, 
     other_changes: false,
     counts: { same: 1, updated: 3, added: 1, removed: 0 },
     marks: { downgrade: 1, major: 1, zero_minor: 1, order_unknown: 0, new_package: 1, swapped: 1, runs_code: 0 },
+    packages: ["a/down", "a/new", "a/swap", "a/up", "a/zero"],
+    packages_changed: 5,
   });
 
   // Something besides versions changed next to an update: summarised, but not complete.
@@ -403,4 +405,75 @@ test("records: moved npm packages, the older section's absence and details, a mo
   const updateChmod = summariseLocks([{ path: "package-lock.json", before: lock, after: npm({ "node_modules/x": at("x", "1.0.1") }), mode_changed: true }]);
   assert.deepEqual([updateChmod.records[0].complete, updateChmod.records[0].other_changes], [false, true]);
   assert.match(updateChmod.text, /Its file mode also changed/);
+});
+
+test("records: the packages that changed, by every name, in full, whatever the prompt had room for", () => {
+  const record = (path: string, before: string, after: string) => summariseLocks([{ path, before, after }]).records[0];
+  const npm = (packages: Record<string, unknown>) => JSON.stringify({ lockfileVersion: 3, packages: { "": {}, ...packages } });
+  const names = (r: LockRecord) => [r.packages, r.packages_changed];
+
+  // Several copies of one package are one package; a removed one counts; an unchanged one does not.
+  const copies = (v: string) => ({ "node_modules/x": at("x", v), "node_modules/a/node_modules/x": at("x", v), "node_modules/a": at("a", "1.0.0") });
+  assert.deepEqual(names(record("package-lock.json", npm({ ...copies("1.0.0"), "node_modules/gone": at("gone", "1.0.0") }), npm(copies("1.0.1")))), [["gone", "x"], 2]);
+
+  // An alias goes by its folder and by the package in it, before and after.
+  const alias = (name: string, v: string) => npm({ "node_modules/pay": { ...at("pay", v), name } });
+  assert.deepEqual(names(record("package-lock.json", alias("@acme/checkout", "1.0.0"), alias("@acme/checkout", "1.0.1"))), [["@acme/checkout", "pay"], 1]);
+  assert.deepEqual(record("package-lock.json", alias("@acme/checkout", "1.0.0"), alias("harmless", "1.0.0")).packages, ["@acme/checkout", "harmless", "pay"]);
+  // lockfileVersion 1 has the other name only in the version.
+  const v1 = (version: string) => JSON.stringify({ lockfileVersion: 1, dependencies: { pay: { version } } });
+  assert.deepEqual(record("package-lock.json", v1("npm:@acme/checkout@1.0.0"), v1("npm:other@1.0.1")).packages, ["@acme/checkout", "other", "pay"]);
+
+  // Each place that names the package counts on its own: the name field does not hide the alias in the version, or the download.
+  const both = (extra: object) => JSON.stringify({ lockfileVersion: 1, dependencies: { a: { version: "1.0.0" }, ...extra } });
+  assert.deepEqual(record("package-lock.json", both({}), both({ pay: { name: "pay", version: "npm:@acme/checkout@1.0.0" } })).packages, ["@acme/checkout", "pay"]);
+  const from = (resolved: string) => npm({ "node_modules/pay": { version: "1.0.0", resolved } });
+  for (const url of ["https://registry.example/@acme/checkout/-/checkout-1.0.0.tgz", "https://registry.example/repo/npm/@acme%2fcheckout/-/checkout-1.0.0.tgz", "https://registry.example/%40acme%2F%63heckout/-/checkout-1.0.0.tgz", "@acme/checkout/-/checkout-1.0.0.tgz", "%40acme%2fcheckout/-/checkout-1.0.0.tgz"]) {
+    assert.deepEqual(record("package-lock.json", npm({}), from(url)).packages, ["@acme/checkout", "pay"], url);
+  }
+  // lockfileVersion 1 can have the address as the version.
+  assert.deepEqual(record("package-lock.json", both({}), both({ pay: { version: "https://registry.example/%40acme%2fcheckout/-/checkout-1.0.0.tgz" } })).packages, ["@acme/checkout", "pay"]);
+  assert.equal(record("package-lock.json", both({}), both({ pay: { version: "https://registry.example/%2540acme%252fcheckout/-/checkout-1.0.0.tgz" } })).status, "not_summarised");
+  // A version 2 file can name it only in its older section.
+  const two = (extra: object, older: object) => JSON.stringify({ lockfileVersion: 2, packages: { "": {}, ...extra }, dependencies: older });
+  const older = two({ "node_modules/pay": { version: "1.0.0" } }, { pay: { version: "1.0.0", name: "@acme/checkout" } });
+  assert.deepEqual(record("package-lock.json", two({}, {}), older).packages, ["@acme/checkout", "pay"]);
+  // A new or deleted version 2 file whose sections disagree is not told in full by its packages; one that agrees is.
+  const agreed = two({ "node_modules/pay": { version: "1.0.0" } }, { pay: { version: "1.0.0" } });
+  const hidden = two({}, { "@acme/checkout": { version: "1.0.0" } });
+  const side = (before: string | null, after: string | null) => {
+    const r = summariseLocks([{ path: "package-lock.json", before, after }]).records[0];
+    return [r.complete, r.other_changes];
+  };
+  assert.deepEqual([side(null, agreed), side(agreed, null)], [[true, false], [true, false]]);
+  assert.deepEqual([side(null, hidden), side(hidden, null)], [[false, true], [false, true]]);
+  // Only the older section's name changed: not "no package changed".
+  const named = (name: string) => two({ "node_modules/pay": { version: "1.0.0" } }, { pay: { version: "1.0.0", name } });
+  assert.deepEqual(side(named("@acme/checkout"), named("other")), [false, true]);
+  // A lasting disagreement about the name does not hide a new one about the version.
+  const lasting = (v: string) => two({ "node_modules/pay": { version: v } }, { pay: { version: "1.0.0", name: "@acme/checkout" } });
+  assert.deepEqual(side(lasting("1.0.0"), lasting("1.0.1")), [false, true]);
+  // An address that cannot be decoded for certain could name any package: not summarised, so a person.
+  for (const url of ["https://registry.example/%2540acme%252Fcheckout/-/checkout-1.0.0.tgz", "https://registry.example/%zz/-/checkout-1.0.0.tgz", "%2540acme%252Fcheckout/-/checkout-1.0.0.tgz"]) {
+    assert.deepEqual([record("package-lock.json", npm({}), from(url)).status, record("package-lock.json", npm({}), from(url)).complete], ["not_summarised", false], url);
+  }
+  // Two copies of one version that came from different packages, joined by a move: both are named.
+  const copy = (name: string) => ({ version: "1.0.0", resolved: `https://registry.example/${name}/-/x-1.0.0.tgz` });
+  const movedCopies = record("package-lock.json", npm({ "node_modules/a/node_modules/pay": copy("@acme/checkout"), "node_modules/b/node_modules/pay": copy("other") }), npm({ "node_modules/pay": at("pay", "1.0.1") }));
+  assert.deepEqual([movedCopies.packages, movedCopies.packages_changed], [["@acme/checkout", "other", "pay"], 1]);
+  // A scope that ends in node_modules keeps its name.
+  const scoped = (v: string) => npm({ "node_modules/@acme-node_modules/pay": at("pay", v) });
+  assert.deepEqual(record("package-lock.json", scoped("1.0.0"), scoped("1.0.1")).packages, ["@acme-node_modules/pay"]);
+  // Versions of equal order but other text are a change, shown and named.
+  const built = (v: string) => JSON.stringify({ packages: [{ name: "acme/pay", version: v }] });
+  for (const [was, now] of [["1.0.0+build1", "1.0.0+build2"], ["v1.0.0", "1.0.0"]]) {
+    const r = summariseLocks([{ path: "composer.lock", before: built(was), after: built(now) }]);
+    assert.deepEqual([r.records[0].packages, r.records[0].counts?.updated, r.records[0].complete], [["acme/pay"], 1, true]);
+    assert.match(r.text, /acme\/pay \S+ -> \S+ \[the same version by its order, written differently\]/);
+  }
+
+  // Every name is recorded, also when the prompt has no room for all, and long names are not cut.
+  const bulk = (v: string) => composer([...Array.from({ length: 1500 }, (_, i) => ({ name: `acme/p${i}`, version: v })), { name: `acme/${"long".repeat(60)}`, version: v }]);
+  const big = record("composer.lock", bulk("1.0.0"), bulk("1.0.1"));
+  assert.deepEqual([big.complete, big.packages_changed, big.packages?.includes(`acme/${"long".repeat(60)}`)], [false, 1501, true]);
 });

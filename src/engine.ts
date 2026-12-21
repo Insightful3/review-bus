@@ -310,6 +310,9 @@ export function gateReadable(r: Review, id: string): boolean {
     const factsOk =
       isObj(f) && Array.isArray(f.stops) && f.stops.every((x) => typeof x === "string") && Array.isArray(f.paths) && f.paths.every((x) => typeof x === "string") &&
       filled(f.rubric) && isObj(f.lock_jumps) && Object.values(f.lock_jumps).every((x) => typeof x === "boolean") &&
+      // The first 0.6 builds recorded neither of the two; one without the other is damage.
+      ((f.lock_packages === undefined && f.packages === undefined) ||
+        (isObj(f.lock_packages) && Object.values(f.lock_packages).every((x) => Array.isArray(x) && x.every((n) => typeof n === "string")) && packagesOk(f))) &&
       isObj(track) && finite(track.n) && finite(track.approved) && finite(track.blocking_per_round) && (track.approved as number) <= (track.n as number) &&
       ["lines", "files", "reviewers", "rounds", "open_high"].every((k) => finite(f[k]));
     if (
@@ -321,6 +324,16 @@ export function gateReadable(r: Review, id: string): boolean {
   }
   if (r.gate !== undefined && !Array.isArray(r.gate)) return false;
   return true;
+}
+
+/** The package counts of a recorded answer: an answer without stops must name the packages of every lock file it covers. */
+function packagesOk(f: Record<string, unknown>): boolean {
+  const names = f.lock_packages as Record<string, string[]>;
+  const total = Object.values(names).reduce((n, x) => n + x.length, 0);
+  const changed = Object.values(names).filter((x) => x.length).length;
+  if (!Number.isSafeInteger(f.packages) || (f.packages as number) < 0 || (f.packages as number) > total) return false;
+  if ((f.stops as string[]).length) return true; // a lock file without a usable record is one of the stops
+  return Object.keys(f.lock_jumps as object).every((l) => Object.hasOwn(names, l)) && (f.packages as number) >= changed; // at least one in each file that names any
 }
 
 export class Engine {

@@ -124,6 +124,8 @@ const Config = z.object({
       rubrics: z.array(z.string()).default(["code"]),
       // Added to the built-in always-person paths (CI and deploy files, migrations).
       always_person: z.array(z.string()).default([]),
+      // Packages that always need a person, by name as the lock file has it (payments, sign-in): "laravel/fortify", "@paddle/*".
+      always_person_packages: z.array(z.string().min(1)).default([]),
       // Checked before the built-in risks (docs and tests 0, lock files 50 or 70, anything else 30). Risk 100 needs a person.
       path_rules: z.array(z.object({ pattern: z.string(), risk: z.number().min(0).max(100) })).default([]),
       criteria: z
@@ -143,6 +145,7 @@ const Config = z.object({
       weights: { evidence: 40, scope: 20, blast_radius: 25, track_record: 15 },
       rubrics: ["code"],
       always_person: [],
+      always_person_packages: [],
       path_rules: [],
       criteria: [],
     }),

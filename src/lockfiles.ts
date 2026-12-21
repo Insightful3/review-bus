@@ -28,6 +28,8 @@ type Format = "composer" | "npm";
 
 interface Locked {
   name: string;
+  /** Every name it goes by, in full: an npm alias has the folder's name and the name of the package in it. */
+  names: string[];
   version: string;
   /** Where the package is installed, when that is not the top level (npm). */
   place: string | null;
@@ -64,6 +66,12 @@ export interface LockRecord {
   other_changes: boolean | null;
   counts?: { same: number; updated: number; added: number; removed: number };
   marks?: Record<Mark, number>;
+  /** Every package with a change, by each name the file gives it, before and after, in full (untrusted). */
+  packages?: string[];
+  /** How many packages those are: an alias is one, and so are several copies of one package. */
+  packages_changed?: number;
+  /** Added and removed lines of this file's diff. */
+  lines?: number;
 }
 export type Mark = "downgrade" | "major" | "zero_minor" | "order_unknown" | "new_package" | "swapped" | "runs_code";
 const NO_MARKS = (): Record<Mark, number> => ({ downgrade: 0, major: 0, zero_minor: 0, order_unknown: 0, new_package: 0, swapped: 0, runs_code: 0 });
@@ -75,7 +83,7 @@ export function lockFormat(file: string): Format | null {
 }
 
 /** One line of printable ASCII without spaces or markup: no name can add a line, close a tag or read as a sentence. */
-function clean(text: string, max: number): string {
+export function clean(text: string, max: number): string {
   const safe = text.slice(0, max + 1).replace(/[^\x21-\x7e]|[<>`]/g, "?");
   return safe.length > max ? `${safe.slice(0, max - 3)}...` : safe;
 }
@@ -122,6 +130,7 @@ function parseComposer(data: Json): Map<string, Locked> {
     const dist = isObject(p.dist) ? p.dist : {};
     out.set(key, {
       name: str(p.name),
+      names: [str(p.name)],
       version: str(p.version),
       place: null,
       origin: [
@@ -141,11 +150,31 @@ function parseComposer(data: Json): Map<string, Locked> {
   return out;
 }
 
+/**
+ * The names in a registry's download address, <name>/-/<file>, decoded once as the registry does.
+ * An address that cannot be decoded, or is still encoded after that, could name any package: the
+ * file then counts as unreadable, which sends it to a person.
+ */
+function downloadNames(resolved: string): string[] {
+  // With another scheme (git, file) it is no registry address; without any, it can be relative to the registry.
+  const scheme = resolved.match(/^[a-z][a-z0-9+.-]*:/i)?.[0].toLowerCase();
+  if (scheme ? !/^https?:$/.test(scheme) : !/[/%]/.test(resolved)) return [];
+  const route = decodeURIComponent(new URL(resolved, "https://registry.invalid/").pathname);
+  if (/%[0-9a-f]{2}/i.test(route)) throw new Error("address encoded twice");
+  return [...route.matchAll(/(?<=\/)(?:@[^/]+\/)?[^/@]+(?=\/-\/)/g)].map((m) => m[0]);
+}
+
 function npmEntry(key: string, p: Json): Locked {
-  const folder = key.slice(key.lastIndexOf("node_modules/") + "node_modules/".length);
+  // After the last whole "node_modules" folder: a scope's own name may end in it (@acme-node_modules/x).
+  const folder = key.split(/(?:^|\/)node_modules\//).at(-1)!;
+  // Every place that names the package, each on its own: the folder, the name field, the version of an
+  // alias in lockfileVersion 1 ("npm:other@1.0.0") and the registry's download address (<name>/-/<file>),
+  // which version 1 can also have as the version.
+  const alias = str(p.version).match(/^npm:(.[^@]*)@/)?.[1];
   return {
     // An alias ("npm:other@1") is installed under another name than the package it holds.
     name: str(p.name) && str(p.name) !== folder ? `${folder}(${str(p.name)})` : folder,
+    names: [...new Set([folder, str(p.name), alias ?? "", ...downloadNames(str(p.resolved)), ...downloadNames(str(p.version))])].filter(Boolean),
     version: str(p.version) || (p.link === true ? "(link)" : "(none)"),
     place: key === `node_modules/${folder}` ? null : key,
     origin: [
@@ -205,11 +234,11 @@ const MANIFEST = ["name", "version"];
  * project's and workspaces' own entries besides what mirrors their package.json, plus whether the
  * older "dependencies" section of a version 2 file disagrees with "packages".
  */
-function parseLock(format: Format, text: string | null): { packages: Map<string, Locked>; top: string } {
-  if (text === null) return { packages: new Map(), top: "" };
+function parseLock(format: Format, text: string | null): { packages: Map<string, Locked>; top: string; disagrees: boolean } {
+  if (text === null) return { packages: new Map(), top: "", disagrees: false };
   const data: unknown = JSON.parse(text.replace(/^\uFEFF/, ""));
   if (!isObject(data)) throw new Error("not an object");
-  if (format === "composer") return { packages: parseComposer(data), top: stable(without(data, ["packages", "packages-dev", "content-hash"])) };
+  if (format === "composer") return { packages: parseComposer(data), top: stable(without(data, ["packages", "packages-dev", "content-hash"])), disagrees: false };
   const packages = parseNpm(data);
   const own = isObject(data.packages)
     ? Object.fromEntries(Object.entries(data.packages).filter(([k, p]) => !/(^|\/)node_modules\/[^/]/.test(k) && isObject(p)).map(([k, p]) => [k, without(p as Json, MANIFEST)]))
@@ -225,13 +254,18 @@ function parseLock(format: Format, text: string | null): { packages: Map<string,
       const q = packages.get(k);
       // A workspace link is "file:<folder>" in the older section and a link to <folder> in packages.
       const agrees = q && (q.version === "(link)" ? p.version === `file:${q.origin[0].value}` : q.version === p.version && stable(q.origin.map((o) => o.value)) === stable(p.origin.map((o) => o.value)) && q.group === p.group);
+      // Either section can name the package behind an alias; naming different ones is a disagreement.
+      const sameNames = q && stable([...q.names].sort()) === stable([...p.names].sort());
+      if (q) q.names = [...new Set([...q.names, ...p.names])];
       // The full older entry, so a disagreement that changes (another checksum, say) is a change too.
       if (!agrees) legacy.push(`${k}=${stable([p.version, p.origin.map((o) => o.value), p.group])}`);
+      // Kept apart, so a lasting disagreement about the name cannot hide a new one about the version.
+      if (q && !sameNames) legacy.push(`${k} names ${stable([...p.names].sort())}`);
     }
     for (const k of packages.keys()) if (!older.has(k)) legacy.push(`${k} missing`);
   }
   // The project's own name and version change with every release of it.
-  return { packages, top: stable({ ...without(data, ["packages", "dependencies", "name", "version"]), "(own)": own, "(legacy)": legacy.sort() }) };
+  return { packages, top: stable({ ...without(data, ["packages", "dependencies", "name", "version"]), "(own)": own, "(legacy)": legacy.sort() }), disagrees: legacy.length > 0 && (packages.size > 0 || data.dependencies !== undefined) };
 }
 
 /**
@@ -239,7 +273,9 @@ function parseLock(format: Format, text: string | null): { packages: Map<string,
  * its version, or the file's top level. A package whose version changed may change everything else.
  */
 function otherChanges(before: ReturnType<typeof parseLock>, after: ReturnType<typeof parseLock>, format: Format, wasNew: boolean, isGone: boolean): boolean {
-  if (wasNew || isGone) return false; // a new or deleted file: every package is listed as added or removed
+  // A new or deleted file: every package is listed as added or removed, unless its two sections disagree
+  // about them (older npm would install what the list does not name).
+  if (wasNew || isGone) return (wasNew ? after : before).disagrees;
   if (before.top !== after.top) return true;
   for (const [key, now] of after.packages) {
     const was = before.packages.get(key);
@@ -387,19 +423,31 @@ interface Entry {
   count: number;
 }
 
-/** The entries to show, and whether a moved package changed production or development (another change). */
-function compareLocks(before: Map<string, Locked>, after: Map<string, Locked>, format: Format): { entries: Entry[]; movedGroup: boolean } {
+/** The entries to show, the packages they are about (by name, with every name of each), and whether a moved package changed production or development (another change). */
+function compareLocks(before: Map<string, Locked>, after: Map<string, Locked>, format: Format): { entries: Entry[]; movedGroup: boolean; touched: Map<string, Set<string>> } {
   const entries = new Map<string, Entry>();
+  const touched = new Map<string, Set<string>>();
+  // Every install folder whose package is not exactly the same before and after, whatever the list
+  // below makes of it (it joins copies and moves, so it cannot be relied on to name them all).
+  for (const [side, other] of [[before, after], [after, before]]) {
+    for (const [folder, p] of side) {
+      const q = other.get(folder);
+      if (q && JSON.stringify(p) === JSON.stringify(q)) continue;
+      const names = touched.get(p.name) ?? new Set<string>();
+      for (const n of p.names) names.add(n);
+      touched.set(p.name, names);
+    }
+  }
   let movedGroup = false;
   /**
    * The same change in several install folders is one entry. Entries are told apart by the full
    * names, versions and addresses (raw), never by the shortened text a reader sees.
    */
-  const add = (section: Section, priority: number, text: string, place: string | null, raw: string, ...flags: (Mark | undefined)[]) => {
+  const add = (section: Section, priority: number, text: string, p: Locked, raw: string, ...flags: (Mark | undefined)[]) => {
     const id = `${section}\0${raw}`;
     const e = entries.get(id);
     if (e) e.count++;
-    else entries.set(id, { section, priority, text, place, count: 1, flags: flags.filter((f): f is Mark => Boolean(f)) });
+    else entries.set(id, { section, priority, text, place: p.place, count: 1, flags: flags.filter((f): f is Mark => Boolean(f)) });
   };
   /** A package that now runs code by itself, where it did not before (or not the same way). */
   // Compared in full (hooks); shown as hooksText, review-bus's own words around cleaned file names.
@@ -409,8 +457,8 @@ function compareLocks(before: Map<string, Locked>, after: Map<string, Locked>, f
   const [old, current] = [indexCopies(before, format), indexCopies(after, format)];
   const key = (p: Locked) => versionKey(p.version, format);
   const label = (p: Locked) => `${clean(p.name, 120)} ${version(p.version)}`;
-  const updated = (was: Locked, now: Locked, mark: string, place: string | null) =>
-    add("updated", mark || hooksMark(was, now) ? 1 : 3, `${label(was)} -> ${version(now.version)}${mark ? ` [${mark}]` : ""}${hooksMark(was, now)}`, place, raw(was.name, was.version, now.version, was.hooks, now.hooks), flagOf(mark), hooksFlag(was, now));
+  const updated = (was: Locked, now: Locked, mark: string) =>
+    add("updated", mark || hooksMark(was, now) ? 1 : 3, `${label(was)} -> ${version(now.version)}${mark ? ` [${mark}]` : ""}${hooksMark(was, now)}`, now, raw(was.name, was.version, now.version, was.hooks, now.hooks), flagOf(mark), hooksFlag(was, now));
 
   // npm moves packages between install folders. A version that is gone and a new version of the same
   // package in another folder are an update, with its marks, when there is one of each.
@@ -441,7 +489,7 @@ function compareLocks(before: Map<string, Locked>, after: Map<string, Locked>, f
   const swapped = (now: Locked): boolean => {
     const copies = old.get(now.name)?.versions.get(key(now));
     if (!copies || copies.origins.has(originKey(now))) return false;
-    add("same", 0, `${label(now)}: ${originChanges(copies.first, now).join("; ")}`, now.place, raw(now.name, now.version, originKey(copies.first), originKey(now)), "swapped");
+    add("same", 0, `${label(now)}: ${originChanges(copies.first, now).join("; ")}`, now, raw(now.name, now.version, originKey(copies.first), originKey(now)), "swapped");
     return true;
   };
 
@@ -450,19 +498,23 @@ function compareLocks(before: Map<string, Locked>, after: Map<string, Locked>, f
     if (was && was.name === now.name) {
       const mark = updateMark(was.version, now.version, format);
       if (mark !== null) {
-        updated(was, now, mark, now.place);
+        updated(was, now, mark);
         swapped(now); // the new version may have been locked in another folder before
       } else {
         const changes = originChanges(was, now);
         const runs = hooksMark(was, now);
+        if (!changes.length && !runs && was.version !== now.version) {
+          // Equal in order, but not the same text (1.0.0+build1 and 1.0.0+build2, v1.0.0 and 1.0.0): it is still a change.
+          add("updated", 3, `${label(was)} -> ${version(now.version)} [the same version by its order, written differently]`, now, raw(now.name, was.version, now.version, "written"));
+        }
         if (changes.length || runs) {
-          add("same", 0, `${label(now)}:${changes.length ? ` ${changes.join("; ")}` : ""}${runs}`, now.place, raw(now.name, now.version, originKey(was), originKey(now), was.hooks, now.hooks), changes.length ? "swapped" : undefined, hooksFlag(was, now));
+          add("same", 0, `${label(now)}:${changes.length ? ` ${changes.join("; ")}` : ""}${runs}`, now, raw(now.name, now.version, originKey(was), originKey(now), was.hooks, now.hooks), changes.length ? "swapped" : undefined, hooksFlag(was, now));
         }
       }
       continue;
     }
     // Another package in the same folder (an alias pointed elsewhere) is one removed and one added.
-    if (was) add("removed", 4, label(was), was.place, raw(was.name, was.version));
+    if (was) add("removed", 4, label(was), was, raw(was.name, was.version));
     if (swapped(now)) continue; // moving the install folder must not hide a swapped package
     const known = old.get(now.name);
     const from = pairOf(now);
@@ -471,21 +523,21 @@ function compareLocks(before: Map<string, Locked>, after: Map<string, Locked>, f
       // A copy in another folder: it must not bring production or code-running that no copy had.
       if (!copy.groups.has(now.group)) movedGroup = true;
       const runs = now.hooks && !copy.hooks.has(now.hooks) ? hooksMark(null, now) : "";
-      add("added", runs ? 1 : 5, `${label(now)} (another copy of a version that was already locked)${runs}`, now.place, raw(now.name, now.version, "copy", runs ? now.hooks : ""), runs ? "runs_code" : undefined);
+      add("added", runs ? 1 : 5, `${label(now)} (another copy of a version that was already locked)${runs}`, now, raw(now.name, now.version, "copy", runs ? now.hooks : ""), runs ? "runs_code" : undefined);
     } else if (from) {
       if (from.group !== now.group) movedGroup = true;
-      updated(from, now, updateMark(from.version, now.version, format) ?? "", now.place);
+      updated(from, now, updateMark(from.version, now.version, format) ?? "");
     } else if (known) {
       const mark = markAgainstAll(known, now);
-      add("added", mark ? 1 : 3, `${label(now)} (another version of a package that was already locked)${mark ? ` [${mark}]` : ""}${hooksMark(null, now)}`, now.place, raw(now.name, now.version, "another", now.hooks), flagOf(mark), hooksFlag(null, now));
-    } else add("added", 2, `${label(now)} [NEW PACKAGE]${now.origin[0].value ? ` from ${address(now.origin[0].value)}` : ""}${hooksMark(null, now)}`, now.place, raw(now.name, now.version, "new", now.origin[0].value, now.hooks), "new_package", hooksFlag(null, now));
+      add("added", mark ? 1 : 3, `${label(now)} (another version of a package that was already locked)${mark ? ` [${mark}]` : ""}${hooksMark(null, now)}`, now, raw(now.name, now.version, "another", now.hooks), flagOf(mark), hooksFlag(null, now));
+    } else add("added", 2, `${label(now)} [NEW PACKAGE]${now.origin[0].value ? ` from ${address(now.origin[0].value)}` : ""}${hooksMark(null, now)}`, now, raw(now.name, now.version, "new", now.origin[0].value, now.hooks), "new_package", hooksFlag(null, now));
   }
   for (const [folder, was] of before) {
     if (after.has(folder) || pairOf(was)) continue;
     const still = current.has(was.name);
-    add("removed", still ? 5 : 4, `${label(was)}${still ? " (the package is still locked elsewhere)" : ""}`, was.place, raw(was.name, was.version));
+    add("removed", still ? 5 : 4, `${label(was)}${still ? " (the package is still locked elsewhere)" : ""}`, was, raw(was.name, was.version));
   }
-  return { entries: [...entries.values()], movedGroup };
+  return { entries: [...entries.values()], movedGroup, touched };
 }
 
 const line = (e: Entry) => `  - ${e.text}${e.count > 1 ? ` (${e.count} places)` : e.place ? ` (in ${clean(e.place, 160)})` : ""}`;
@@ -517,7 +569,7 @@ function summariseFile(c: LockChange, budget: number): { text: string; summarise
     return {
       text: `${head}: the content is unchanged${renamed ? "" : ", only how git tracks it (such as the file mode, which is NOT shown here)"}.`,
       summarised: renamed,
-      record: renamed ? { ...base, status: "unchanged", complete: true, other_changes: false } : { ...base, status: "not_summarised", reason: "only how git tracks the file changed", complete: false, other_changes: false },
+      record: renamed ? { ...base, status: "unchanged", complete: true, other_changes: false, packages: [], packages_changed: 0 } : { ...base, status: "not_summarised", reason: "only how git tracks the file changed", complete: false, other_changes: false },
     };
   }
   const parsed: ReturnType<typeof parseLock>[] = [];
@@ -529,7 +581,7 @@ function summariseFile(c: LockChange, budget: number): { text: string; summarise
       return not(`the file ${when} the change could not be read as a lock file`);
     }
   }
-  const { entries, movedGroup } = compareLocks(parsed[0].packages, parsed[1].packages, format);
+  const { entries, movedGroup, touched } = compareLocks(parsed[0].packages, parsed[1].packages, format);
   const other = (movedGroup && before !== null && after !== null) || otherChanges(parsed[0], parsed[1], format, before === null, after === null) || Boolean(c.mode_changed);
   const total = (s: Section) => entries.filter((e) => e.section === s).length;
   const marks = NO_MARKS();
@@ -543,6 +595,8 @@ function summariseFile(c: LockChange, budget: number): { text: string; summarise
     other_changes: other,
     counts,
     marks,
+    packages: [...new Set([...touched.values()].flatMap((names) => [...names]))].sort(),
+    packages_changed: touched.size,
   });
   const what = before === null ? " (new file)" : after === null ? " (deleted file)" : "";
   const otherLine = "Something besides versions, sources and checksums also changed in this file (an autoload rule, an install script, a dev flag), which is NOT shown here. Read it in change.patch.";

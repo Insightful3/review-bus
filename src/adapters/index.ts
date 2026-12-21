@@ -458,6 +458,25 @@ export const AGY_READ_ONLY = { permissions: { deny: ["write_file(/)", "command(r
 export const AGY_INSTRUCTION =
   "Your full instructions and the work to review are in the file agy-prompt.md in the current folder. Open it with your file viewing tool (do not run shell commands), follow it, and return only JSON matching the output schema.";
 
+/** agy's command line for a reviewer; scripts/check-agy-isolation.mjs uses the same one. */
+export function agyArgs(instruction: string, schemaFile: string, opts: { model: string | null; effort: string | null; args: string[] }): string[] {
+  return [
+    "-p",
+    instruction,
+    "--output-format",
+    "json",
+    "--json-schema",
+    schemaFile,
+    "--sandbox",
+    "--disable-slash-commands",
+    "--settings",
+    JSON.stringify(AGY_READ_ONLY),
+    ...(opts.model ? ["--model", opts.model] : []),
+    ...(opts.effort ? ["--effort", opts.effort] : []),
+    ...opts.args,
+  ];
+}
+
 /** The reviewer answer in agy's response: the last line that is a JSON object (agy can print an earlier attempt first). */
 export function agyAnswer(response: string): unknown {
   const text = response.trim();
@@ -481,21 +500,7 @@ async function runAgy(cfg: AdapterConfig, job: ReviewJob): Promise<RawResult> {
   const schemaFile = path.join(job.outDir, `${job.reviewerName}.schema.json`);
   writeFileSync(schemaFile, JSON.stringify(job.schema ?? reviewerOutputJsonSchema()));
   writeFileSync(path.join(job.cwd, "agy-prompt.md"), job.prompt, { mode: 0o600 });
-  const args = [
-    "-p",
-    AGY_INSTRUCTION,
-    "--output-format",
-    "json",
-    "--json-schema",
-    schemaFile,
-    "--sandbox",
-    "--disable-slash-commands",
-    "--settings",
-    JSON.stringify(AGY_READ_ONLY),
-    ...(job.model ? ["--model", job.model] : []),
-    ...(job.effort ? ["--effort", job.effort] : []),
-    ...cfg.args,
-  ];
+  const args = agyArgs(AGY_INSTRUCTION, schemaFile, { model: job.model, effort: job.effort, args: cfg.args });
   const r = await runProcess(cfg.command, args, { cwd: job.cwd, stdin: "", timeoutMs: cfg.timeout_seconds * 1000, signal: job.signal });
   writeFileSync(path.join(job.outDir, `${job.reviewerName}.out.json`), r.stdout);
   if (r.stderr.trim()) writeFileSync(path.join(job.outDir, `${job.reviewerName}.log.txt`), r.stderr);

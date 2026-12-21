@@ -16,7 +16,7 @@ import type { Review } from "../src/types.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 type Policy = Parameters<typeof decide>[1];
-const POLICY: Policy = { mode: "shadow", threshold: 75, weights: { evidence: 40, scope: 20, blast_radius: 25, track_record: 15 }, rubrics: ["code"], always_person: [], path_rules: [], criteria: [] };
+const POLICY: Policy = { mode: "shadow", threshold: 75, weights: { evidence: 40, scope: 20, blast_radius: 25, track_record: 15 }, rubrics: ["code"], always_person: [], always_person_packages: [], path_rules: [], criteria: [] };
 const facts = (over: Partial<GateFacts> = {}): GateFacts => ({
   stops: [],
   rubric: "code",
@@ -24,6 +24,8 @@ const facts = (over: Partial<GateFacts> = {}): GateFacts => ({
   lock_jumps: {},
   lines: 40,
   files: 1,
+  lock_packages: {},
+  packages: 0,
   reviewers: 2,
   rounds: 1,
   open_high: 0,
@@ -75,6 +77,27 @@ test("decide: the exact average is compared, not the rounded one; risk 100 anywh
   // A lock file the owner protects: a stop, not the built-in 50.
   assert.match(decide(facts({ paths: ["package-lock.json"] }), { ...POLICY, path_rules: [{ pattern: "package-lock.json", risk: 100 }] }).stops.join(), /package-lock\.json has risk 100/);
   assert.equal(decide(facts({ paths: ["package-lock.json"] }), { ...POLICY, path_rules: [{ pattern: "package-lock.json", risk: 80 }] }).criteria.find((c) => c.name === "blast radius")?.score, 20);
+});
+
+test("decide: a package changed in a lock file counts as 10 lines; listed packages always need a person", () => {
+  const scope = (over: Partial<GateFacts>, policy: Policy = POLICY) => decide(facts(over), policy).criteria.find((c) => c.name === "change scope")!;
+  const lock = (n: number, lines = 0): Partial<GateFacts> => ({ lines, packages: n, paths: ["composer.lock"], lock_packages: { "composer.lock": Array.from({ length: n }, (_, i) => `acme/p${i}`) } });
+  assert.deepEqual([5, 6, 20, 21, 50, 51, 100, 101].map((n) => scope(lock(n)).score), [100, 85, 85, 60, 60, 35, 35, 10]);
+  assert.equal(scope(lock(5, 1)).score, 85); // with the lines of the other files
+  assert.match(scope(lock(2, 3)).reasons, /3 line\(s\) in 1 file\(s\), and 2 package\(s\) in lock files at 10 lines each/);
+  // Own size rules see the same size.
+  const own = decide(facts(lock(3)), { ...POLICY, criteria: [{ name: "small", weight: 10, paths: [], size: [{ max_lines: 29, score: 100 }, { max_lines: 30, score: 40 }] }] });
+  assert.equal(own.criteria.at(-1)?.score, 40);
+
+  const stops = (names: string[], rules: string[]) => decide(facts({ lock_packages: { "app/composer.lock": names }, packages: names.length }), { ...POLICY, always_person_packages: rules }).stops.join("\n");
+  assert.match(stops(["laravel/fortify", "acme/log"], ["laravel/fortify"]), /app\/composer\.lock changes 1 package name\(s\) on the always-person list: laravel\/fortify \(laravel\/fortify\)/);
+  assert.match(stops(["Laravel/Fortify"], ["laravel/*"]), /Laravel\/Fortify \(laravel\/\*\)/);
+  assert.match(stops(["@paddle/paddle-js"], ["@Paddle/*"]), /always-person list/);
+  assert.equal(stops(["acme/log", "fortify"], ["laravel/fortify", "@paddle/*"]), "");
+  assert.equal(stops(["laravel/fortify"], []), "");
+  // Names come from the file: shown cleaned, and only the first ten.
+  assert.match(stops(["pay\n<b>now"], ["pay**"]), /pay\?\?b\?now \(pay\*\*\)$/);
+  assert.match(stops(Array.from({ length: 12 }, (_, i) => `pay/${i}`), ["pay/*"]), /12 package name\(s\).*pay\/9 \(pay\/\*\), \.\.\.$/);
 });
 
 /** A minimal review for the history rules; only what they read. */
@@ -301,6 +324,46 @@ test("gate: binary files, lock file downgrades and CI files go to a person", asy
   assert.match(stops, /\.github\/workflows\/ci\.yml is on the always-person list/);
 });
 
+test("gate: a lock file update is sized by its packages, not its lines; a listed package sends it to a person", async () => {
+  // Each package has 30 lines of its own metadata, which change with the version: 180 changed lines, 3 packages.
+  const lock = (v: string) => JSON.stringify({ packages: ["acme/http", "acme/log", "acme/pay"].map((name) => ({ name, version: v, extra: Array.from({ length: 30 }, (_, i) => `${v}-${i}`) })) }, null, 1);
+  const { repo, head } = prRepo("sized", { "composer.lock": lock("1.0.1"), "src/app.js": "export const x = 3;\n" }, { "src/app.js": "export const x = 1;\n", "composer.lock": lock("1.0.0") });
+  const r = await review(repo);
+  const { json, text } = await gate(r.review_id, repo, head);
+  assert.deepEqual([json.answer, json.stops], ["pass", []], text);
+  const saved = () => JSON.parse(readFileSync(path.join(tmp, "reviews", r.review_id, "review.json"), "utf8"));
+  const { lines, packages, lock_packages } = saved().gate[0].facts;
+  assert.deepEqual({ lines, packages, lock_packages }, { lines: 2, packages: 3, lock_packages: { "composer.lock": ["acme/http", "acme/log", "acme/pay"] } });
+  assert.match(text, /change scope: 100 x 20/);
+
+  const listed = path.join(tmp, "listed.json");
+  writeFileSync(listed, JSON.stringify({ ...JSON.parse(readFileSync(configFile, "utf8")), gate: { always_person_packages: ["acme/pay"] } }));
+  const args = ["gate", r.review_id, "--repo", REMOTE, "--pr", "7", "--target", "main", "--target-sha", sh(repo, "rev-parse", "main").trim(), "--head", head, "--author", "anthropic"];
+  const rb = spawnSync(process.execPath, [path.join(ROOT, "dist/src/cli.js"), ...args], { env: { ...process.env, REVIEW_BUS_CONFIG: listed }, encoding: "utf8" });
+  assert.equal(rb.status, 3, rb.stderr);
+  assert.match(rb.stdout, /would ask a person[\s\S]*composer\.lock changes 1 package name\(s\) on the always-person list: acme\/pay/);
+
+  // Only a package's own metadata changed: no package stands in for the lines, so they stay in the size.
+  const meta = prRepo("meta", { "composer.lock": lock("1.0.0").replace('"1.0.0-0"', '"other"') }, { "composer.lock": lock("1.0.0") });
+  const m = await review(meta.repo);
+  assert.match((await gate(m.review_id, meta.repo, meta.head)).json.stops.join("\n"), /composer\.lock: something besides versions/);
+  const f = JSON.parse(readFileSync(path.join(tmp, "reviews", m.review_id, "review.json"), "utf8")).gate[0].facts;
+  assert.deepEqual([f.lines, f.packages], [2, 0]);
+
+  // A review whose lock record lacks the names (an older build) cannot be checked against the list.
+  const file = path.join(tmp, "reviews", r.review_id, "review.json");
+  const good = saved();
+  // Nor can a damaged one: its counts must not make the change look smaller.
+  for (const damage of [{ packages: undefined }, { packages: [1] }, { packages_changed: null }, { packages_changed: -3 }, { packages_changed: 0 }, { packages: [], packages_changed: 0 }, { packages_changed: 4 }, { lines: 1e6 }, { lines: -1 }, { lines: undefined }]) {
+    const bad = JSON.parse(JSON.stringify(good));
+    for (const l of bad.rounds.at(-1).snapshot.git.locks) Object.assign(l, damage);
+    writeFileSync(file, JSON.stringify(bad));
+    assert.match((await gate(r.review_id, repo, head)).json.stops.join("\n"), /composer\.lock: the review has no usable record of which packages changed/, JSON.stringify(damage));
+    assert.ok(saved().gate.at(-1).facts.lines > 100, "the raw lines stay in the size");
+  }
+  writeFileSync(file, JSON.stringify(good));
+});
+
 test("rb gate: exit 3 in shadow mode, 0 and 1 in enforce mode; outcomes and history", async () => {
   const { repo, head } = prRepo("cli", { "src/app.js": "export const x = 6;\n" });
   const r = await review(repo);
@@ -499,6 +562,21 @@ test("second follow-up: a re-review must include the commit the blocker was rais
   assert.equal(without((r) => (r.gate = [answer])), true);
   assert.equal(without((r) => (r.gate = [{ ...answer, policy_hash: "" }])), false);
   assert.equal(without((r) => (r.gate = [{ ...answer, facts: {} }])), false);
+  assert.equal(without((r) => (r.gate = [{ ...answer, facts: { ...facts(), lock_packages: { "composer.lock": [1] } } }])), false);
+  // An answer from the first 0.6 builds has no packages at all: it stays readable and counts; half of them is damage.
+  const { lock_packages: _l, packages: _p, ...first } = facts();
+  assert.equal(without((r) => (r.gate = [{ ...answer, facts: first }])), true);
+  assert.equal(without((r) => (r.gate = [{ ...answer, facts: { ...first, packages: 0 } }])), false);
+  // An answer that could pass must name the packages of each lock file it covers, and its count must fit them.
+  const locked = { ...facts(), lock_jumps: { "composer.lock": false }, lock_packages: { "composer.lock": ["acme/pay"] }, packages: 1 };
+  assert.equal(without((r) => (r.gate = [{ ...answer, facts: locked }])), true);
+  for (const damage of [{ lock_packages: {} }, { packages: 0 }, { packages: 2 }, { packages: 0.5 }]) assert.equal(without((r) => (r.gate = [{ ...answer, facts: { ...locked, ...damage } }])), false, JSON.stringify(damage));
+  const twoLocks = { ...locked, lock_jumps: { "composer.lock": false, "app/composer.lock": false }, lock_packages: { "composer.lock": ["a/a", "a/b", "a/c"], "app/composer.lock": ["a/a", "a/b", "a/c"] } };
+  assert.equal(without((r) => (r.gate = [{ ...answer, facts: { ...twoLocks, packages: 6 } }])), true);
+  assert.equal(without((r) => (r.gate = [{ ...answer, facts: { ...twoLocks, packages: 1 } }])), false);
+  // Replayed: as before without a lock file, a person with one.
+  assert.equal(decide(first, POLICY).answer, "pass");
+  assert.match(decide({ ...first, paths: ["composer.lock"] }, POLICY).stops.join(), /recorded without the lock files' packages/);
   assert.equal(without((r) => (r.gate = [{ ...answer, head: " " }])), false);
   // A damaged sign-off, a reviewer without its adapter, and a track record without numbers.
   assert.equal(without((r) => (r.signoff = {})), false);

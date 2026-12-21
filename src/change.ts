@@ -2,7 +2,7 @@
 // files and the diff, with lockfile and binary diffs left out and the diff cut at MAX_DIFF_CHARS.
 // Used inside the git worker.
 import path from "node:path";
-import type { ChangedFile, Coverage, GitInfo } from "./git.js";
+import { countLines, type ChangedFile, type Coverage, type GitInfo } from "./git.js";
 import { LOCKFILE, summariseLocks, type LockChange, type LockRecord } from "./lockfiles.js";
 
 /** Largest diff put into the prompt; reviewers read the rest from the tree copy. */
@@ -59,11 +59,12 @@ function headerFile(part: string): { file: string; lock: boolean } {
  * Only a line feed starts a line here: a carriage return inside a changed line must not pass for
  * the start of another file's diff, which would hide what follows it.
  */
-export function promptDiff(patch: string): { text: string; omitted: string[]; left_out: Coverage["left_out"]; parts: { file: string; length: number }[] } {
+export function promptDiff(patch: string): { text: string; omitted: string[]; left_out: Coverage["left_out"]; parts: { file: string; length: number }[]; lock_lines: Map<string, number> } {
   const parts = patch.split(/(?<=\n)(?=diff --git )/);
   const omitted: string[] = [];
   const left_out: Coverage["left_out"] = [];
   const kept: { text: string; file: string }[] = [];
+  const lock_lines = new Map<string, number>();
   for (const part of parts) {
     if (!part.startsWith("diff --git ")) {
       kept.push({ text: part, file: "" });
@@ -74,11 +75,15 @@ export function promptDiff(patch: string): { text: string; omitted: string[]; le
     if (lock || binary) {
       omitted.push(file);
       left_out.push({ path: unquoteGit(file), reason: lock ? "lockfile" : "binary" });
+      if (lock) {
+        const n = countLines(part);
+        lock_lines.set(unquoteGit(file), n.insertions + n.deletions);
+      }
       continue;
     }
     kept.push({ text: part, file: unquoteGit(file) });
   }
-  return { text: kept.map((k) => k.text).join(""), omitted, left_out, parts: kept.map((k) => ({ file: k.file, length: k.text.length })) };
+  return { text: kept.map((k) => k.text).join(""), omitted, left_out, parts: kept.map((k) => ({ file: k.file, length: k.text.length })), lock_lines };
 }
 
 /**
@@ -91,7 +96,7 @@ export function changeMarkdown(
   locks: LockChange[] = [],
 ): { text: string; only_left_out: string[] | null; coverage: Coverage; locks: LockRecord[] } {
   const files = info.files.map(fileLine).join("\n");
-  const { text, omitted, left_out, parts } = promptDiff(patch);
+  const { text, omitted, left_out, parts, lock_lines } = promptDiff(patch);
   const lockSummary = summariseLocks(locks);
   // Files whose diff runs past the size limit, wholly or in part.
   const cut: string[] = [];
@@ -110,7 +115,7 @@ export function changeMarkdown(
   return {
     only_left_out: nothingShown ? omitted : null,
     coverage: { left_out, cut },
-    locks: lockSummary.records,
+    locks: lockSummary.records.map((r) => ({ ...r, lines: lock_lines.get(r.path) ?? 0 })),
     text: `Repository: ${path.basename(info.repo_root)}${info.branch ? `, branch ${info.branch}` : ""}
 Mode: ${info.mode === "all" ? "all (the whole project at HEAD, every file shown as new)" : info.mode}${info.base_ref ? `, base ${info.base_ref} (${info.base_sha.slice(0, 12)})` : ""}
 Changed files (${info.files.length}, +${info.insertions} -${info.deletions}):

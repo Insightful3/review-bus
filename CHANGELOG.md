@@ -6,15 +6,18 @@ The merge gate, in shadow mode (TASKS, v0.6 design): `rb gate` and the MCP tool 
 
 - `rb gate <review_id> --repo --pr --target --head --author`: hard stops first (a review that is not of exactly this pull request, fewer than two approving reviewers from two other vendors, an open or deferred blocker anywhere in the pull request's reviews, anything reviewers were not shown, lock file risks, CI and deploy paths, and more), then a weighted score against a threshold of 75. Every answer is recorded in the review with the facts it was computed from. Shadow mode (the default) exits 3 whatever the answer; enforce mode exits 0 for pass and 1 for a person.
 - `rb gate --record merged|fixed|rejected` notes what happened to a pull request; `rb gate --history [--replay]` compares answers with outcomes and counts passes and false passes under the current settings.
-- The `gate` section of the config: mode, threshold, weights, gated rubrics, extra always-person paths, path risks and own criteria.
+- The `gate` section of the config: mode, threshold, weights, gated rubrics, extra always-person paths, packages that always need a person (`always_person_packages`), path risks and own criteria.
+- A changed package in a lock file counts as 10 lines of the change's size, in place of the lock file's own generated lines.
 
 - Fixed: in mode `commit`, `head_sha` recorded the checked-out HEAD instead of the commit that was reviewed.
 - A git round records the repository's remote address (`remote_url`, with any user or password removed), both paths of a rename (`old_path`), changed submodule pointers (`submodule`), which files' diffs were left out of the prompt or cut by its size limit (`coverage`), and a record per changed lock file (`locks`): whether its summary was complete, whether anything besides versions, sources and checksums changed, and how many downgrades, major jumps, new packages, swapped sources and packages that newly run code it had, counted before any display limit.
 - The lock file summary marks a package that newly runs code by itself: an npm install script, Composer autoloaded files or a Composer plugin, also on an update.
+- The lock file summary lists a version that only changed in writing (`1.0.0+build1` to `1.0.0+build2`, `v1.0.0` to `1.0.0`) instead of leaving it out, and keeps the scope of an npm package whose scope ends in `node_modules`.
 - The lock file summary now says when something besides versions, sources and checksums changed in a file next to package updates (an autoload rule, an install script, a move to `packages-dev`), and a file where only the content hash or the formatting changed no longer counts as unexplained.
 - Changed files are read from git's NUL-separated output: a name with a line break or other unusual characters is shown in quotes in `change.md` and can no longer add a line to it. Renames show both paths, and submodule pointers say that the code they point to is not in the change.
 - Decisions carried by `follows` keep whether their finding was blocking or over the limit.
 - A changed file mode (for example made executable) is recorded per file, and on a lock file it is mentioned in the summary as not shown.
+- `npm run check:agy-isolation` (in a clone) tests with made-up files whether an Antigravity reviewer can read outside its review folder. The README no longer says that every reviewer is confined to that folder: for Antigravity it is not established.
 - README: `npm run check:isolation` needs a clone of this repository; the script is not in the npm package.
 
 ## 0.5.2 (2026-12-20)
