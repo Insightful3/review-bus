@@ -5,6 +5,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { INLINE_MAX_CHARS } from "./inline.js";
+import { checkAgyReviewers } from "./agy-check.js";
 import { loadConfig } from "./config.js";
 import { Engine, isActive, onlyPullLeft } from "./engine.js";
 import type { GitSpec } from "./git.js";
@@ -38,6 +39,7 @@ Usage:
   rb gate --history [--replay]
   rb rubrics
   rb rubric-check <folder>
+  rb check-agy                         (can an Antigravity reviewer read outside its review folder? one model call)
   rb serve [--port 7777] [--host 127.0.0.1]
 
 Submit options:
@@ -165,7 +167,7 @@ async function follow(engine: Engine, id: string): Promise<Review> {
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
-  if (cmd === "gate") failCode = 2;
+  if (cmd === "gate" || cmd === "check-agy") failCode = 2;
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
     console.log(USAGE);
     return;
@@ -232,6 +234,16 @@ async function main() {
       if (problems.length) bad++;
     }
     process.exitCode = bad ? 2 : 0;
+    return;
+  }
+  if (cmd === "check-agy") {
+    // 2 (proves nothing) also for a config that cannot be read: 1 means that a file was read.
+    try {
+      process.exitCode = await checkAgyReviewers(loadConfig());
+    } catch (err) {
+      console.error(`The check could not run: ${(err as Error).message}`);
+      process.exitCode = 2;
+    }
     return;
   }
   const engine = new Engine(loadConfig());

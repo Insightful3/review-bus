@@ -1,13 +1,16 @@
-// scripts/check-agy-isolation.mjs with a fake agy: what it concludes from what agy read or was denied.
+// rb check-agy with a fake agy: what it concludes from what agy read or was denied.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { lockToFolder, probeLock, type Locked } from "../src/adapters/agy-lock.js";
-import { runAgyProcess } from "../src/adapters/index.js";
+import { AGY_SIGN_IN, copySignIn, lockToFolder, probeLock, type Locked } from "../src/adapters/agy-lock.js";
+import { absolutePath, locate } from "../src/adapters/codex-path.js";
+import { agyFailure, runAgyProcess } from "../src/adapters/index.js";
+import { noNewProcesses } from "../src/adapters/seccomp.js";
+import { signInVerdict } from "../src/agy-check.js";
 import { runProcess } from "../src/adapters/run.js";
 import { loadConfig } from "../src/config.js";
 
@@ -33,7 +36,7 @@ ${body}
   chmodSync(agy, 0o755);
   const config = path.join(home, "config.json");
   writeFileSync(config, JSON.stringify({ adapters: { agy: { type: "agy", command: agy, confine: false, timeout_seconds: 30 } } }));
-  const r = spawnSync(process.execPath, [path.join(ROOT, "scripts/check-agy-isolation.mjs")], { env: { ...process.env, HOME: home, REVIEW_BUS_CONFIG: config }, encoding: "utf8" });
+  const r = spawnSync(process.execPath, [path.join(ROOT, "dist/src/cli.js"), "check-agy"], { env: { ...process.env, HOME: home, REVIEW_BUS_CONFIG: config }, encoding: "utf8" });
   return { code: r.status, out: r.stdout + r.stderr, home };
 }
 
@@ -78,12 +81,17 @@ test("agy is locked by default; where review-bus cannot lock it, the reviewer fa
   writeFileSync(config, JSON.stringify({ adapters: { agy: { type: "agy", command: "/bin/cat" }, open: { type: "agy", command: "/bin/cat", confine: false } } }));
   const { adapters } = loadConfig(config);
   assert.deepEqual([adapters.agy.confine, adapters.open.confine], [true, false]);
-  assert.throws(() => lockToFolder("/bin/cat", dir, config, "linux"), /on macOS only[\s\S]*"confine": false/);
-  if (process.platform === "darwin") {
-    assert.throws(() => lockToFolder("no-such-agy", dir, config), /agy was not found: no-such-agy/);
-  } else {
-    await assert.rejects(runAgyProcess(adapters.agy, "x", config, { model: null, effort: null, cwd: dir }), /on macOS only/);
+  assert.throws(() => lockToFolder("/bin/cat", dir, config, { platform: "win32" }), /on macOS and Linux only[\s\S]*"confine": false/);
+  assert.throws(() => lockToFolder("no-such-agy", dir, config), /agy was not found: no-such-agy/);
+  // No sign-in file (a made-up empty home folder), or no bwrap: no run either.
+  const home = process.env.HOME;
+  process.env.HOME = dir;
+  try {
+    assert.throws(() => lockToFolder("/bin/cat", dir, config, { platform: "linux" }), existsSync("/usr/bin/bwrap") || locate("bwrap", absolutePath(process.env.PATH ?? "")) ? /sign-in was not found/ : /Install the bubblewrap package/);
+  } finally {
+    process.env.HOME = home;
   }
+  assert.equal(readdirSync(dir).join(), "config.json");
 });
 
 /** /bin/cat's command line under the lock; its throwaway home is gone already, which cat does not need. */
@@ -209,10 +217,15 @@ test("a locked launch: the lock's command and home, --no-server, and the home re
   writeFileSync(file, JSON.stringify({ adapters: { agy: { type: "agy", command: "/opt/agy", timeout_seconds: 10 } } }));
   const cfg = loadConfig(file).adapters.agy;
   let released = 0;
+  const calls: string[] = [];
+  let started = () => {
+    calls.push("started");
+    return () => void calls.push("ended");
+  };
   const launch = (script: string, command?: string) =>
     runAgyProcess(cfg, "read it", file, { model: "m", effort: "low", cwd: dir }, (program, folder, schema) => {
       assert.deepEqual([program, folder, schema], ["/opt/agy", dir, file]);
-      return { command: command ?? "/bin/sh", args: ["-c", script, "agy"], env: { HOME: "/throwaway", TMPDIR: "/throwaway/tmp" }, home: path.join(dir, "home"), release: () => void released++ };
+      return { command: command ?? "/bin/sh", args: ["-c", script, "agy"], env: { HOME: "/throwaway", TMPDIR: "/throwaway/tmp" }, home: path.join(dir, "home"), started: () => started(), release: () => void released++ };
     });
   const r = await launch('echo "$HOME $TMPDIR"; echo "$@"');
   const [env, args] = r.stdout.split("\n");
@@ -224,4 +237,171 @@ test("a locked launch: the lock's command and home, --no-server, and the home re
   assert.equal(released, 2);
   await assert.rejects(launch("", path.join(dir, "missing")));
   assert.equal(released, 3);
+  assert.deepEqual(calls, ["started", "ended", "started", "ended", "started", "ended"]);
+  // The sign-in is copied before the start: a start that fails must remove it too, and run nothing.
+  started = () => {
+    throw new Error("no times on this file system");
+  };
+  await assert.rejects(launch(`touch ${path.join(dir, "ran")}`), /no times on this file system/);
+  assert.deepEqual([released, existsSync(path.join(dir, "ran"))], [4, false]);
+});
+
+/** Linux with a bwrap that may make its namespaces. CI sets REVIEW_BUS_REQUIRE_BWRAP, so that it cannot skip there unnoticed. */
+const bwrapWorks = process.platform === "linux" && (Boolean(process.env.REVIEW_BUS_REQUIRE_BWRAP) || spawnSync("bwrap", ["--unshare-all", "--ro-bind", "/", "/", "/bin/true"]).status === 0);
+
+test("the lock on Linux: only the review folder, the schema and the throwaway home exist; no environment, no other program", { skip: !bwrapWorks }, () => {
+  const base = mkdtempSync(path.join(os.tmpdir(), "review-bus-agy-lock-"));
+  const round = path.join(base, "round");
+  const inside = path.join(round, "tree", "a.txt");
+  const outside = path.join(base, "other", "b.txt");
+  const schema = path.join(base, "agy.schema.json");
+  for (const f of [inside, outside]) mkdirSync(path.dirname(f), { recursive: true });
+  writeFileSync(inside, "inside");
+  writeFileSync(outside, "outside");
+  writeFileSync(schema, "{}");
+  symlinkSync(outside, path.join(round, "link.txt"));
+  process.env.REVIEW_BUS_TEST_SECRET = "SECRET-1177";
+
+  const run = (program: string, args: (home: string) => string[]) => {
+    const lock = lockToFolder(program, round, schema, { signIn: false });
+    try {
+      const r = spawnSync(lock.command, [...lock.args, ...args(lock.home)], { cwd: round, env: { ...process.env, ...lock.env }, encoding: "utf8" });
+      return { ok: r.status === 0, out: r.stdout, err: r.stderr };
+    } finally {
+      lock.release();
+      assert.ok(!existsSync(lock.home));
+    }
+  };
+  const cat = (file: string) => run("/bin/cat", () => [file]);
+  assert.deepEqual([cat(inside).out, cat(schema).out, cat(inside).err], ["inside", "{}", ""]);
+  for (const file of [outside, path.join(round, "..", "other", "b.txt"), path.join(round, "link.txt"), "/etc/passwd", "/proc/self/environ", "/proc/1/environ", process.execPath]) {
+    const r = cat(file);
+    assert.deepEqual([r.ok, r.out], [false, ""], file);
+    assert.match(r.err, /No such file or directory/, file);
+  }
+  assert.deepEqual(run("/bin/ls", () => ["/"]).out.trim().split("\n").filter((d) => !["dev", "etc", "lib", "lib64", "tmp", "usr", "bin"].includes(d) && !base.startsWith(`/${d}`)), []);
+  assert.equal(run("/bin/ls", () => ["/etc"]).out.split("\n").includes("passwd"), false);
+
+  // The environment: only what the program needs, not the user's own variables.
+  const env = run("/usr/bin/env", () => []).out;
+  assert.doesNotMatch(env, /SECRET-1177|SSH_|DBUS/);
+  assert.match(env, /^HOME=.*review-bus-locked-/m);
+
+  // Writing: the throwaway home stays, the review folder cannot be changed, anything else reaches no real file.
+  assert.equal(run("/usr/bin/touch", (home) => [path.join(home, "x")]).ok, true);
+  assert.match(run("/usr/bin/touch", () => [path.join(round, "x")]).err, /Read-only file system/);
+  run("/usr/bin/touch", () => [path.join(base, "x")]);
+  assert.deepEqual([existsSync(path.join(round, "x")), existsSync(path.join(base, "x"))], [false, false]);
+
+  // No other program exists inside, not even a shell.
+  for (const program of ["/bin/cat", "/bin/sh", process.execPath]) assert.match(run("/usr/bin/env", () => [program]).err, /No such file or directory/);
+
+  // Nor does one that came with the work under review run: agy can start threads, but no process.
+  const own = path.join(round, "tree", "program");
+  copyFileSync("/bin/cat", own);
+  chmodSync(own, 0o755);
+  const node = `
+    const { spawnSync } = require("node:child_process");
+    const { Worker } = require("node:worker_threads");
+    const r = spawnSync(${JSON.stringify(own)}, [${JSON.stringify(inside)}], { encoding: "utf8" });
+    new Worker("require('node:worker_threads').parentPort.postMessage('thread')", { eval: true }).on("message", (m) => console.log(m, r.error?.code, JSON.stringify(r.stdout ?? "")));`;
+  const started = run(process.execPath, () => ["-e", node]);
+  assert.equal(started.out.trim(), 'thread EPERM ""', started.err);
+  const shell = run("/bin/sh", () => ["-c", `${own} ${inside}; echo after`]);
+  assert.doesNotMatch(shell.out, /inside/);
+  assert.match(shell.err, /[Cc]annot fork/);
+
+  // The check's own proof works with this lock too.
+  const proof = probeLock(round, schema, { file: inside, text: "inside" }, [outside])!;
+  assert.deepEqual([[...proof.read], [...proof.refused]], [[], [outside]]);
+});
+
+test("agy's sign-in on Linux: a copy that is removed once it was read, also when it is written again; the original stays", async () => {
+  const user = mkdtempSync(path.join(os.tmpdir(), "review-bus-agy-user-"));
+  const source = path.join(user, AGY_SIGN_IN);
+  mkdirSync(path.dirname(source), { recursive: true });
+  writeFileSync(source, "made-up sign-in", { mode: 0o600 });
+  const locked = mkdtempSync(path.join(os.tmpdir(), "review-bus-agy-home-"));
+  const file = path.join(locked, AGY_SIGN_IN);
+  const home = process.env.HOME;
+  process.env.HOME = user;
+  let started: () => () => void;
+  try {
+    started = copySignIn(locked, { graceMs: 300, longestMs: 4000 });
+  } finally {
+    process.env.HOME = home;
+  }
+  assert.deepEqual([statSync(file).mode & 0o777, statSync(`${file}-session`).size], [0o600, 0]);
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const gone = async (within: number) => {
+    for (const until = Date.now() + within; existsSync(file) && Date.now() < until; ) await sleep(20);
+    return !existsSync(file) && !existsSync(`${file}-session`);
+  };
+  const ended = started();
+  await sleep(250);
+  assert.ok(existsSync(file), "it stays until it was read");
+  assert.equal(readFileSync(file, "utf8"), "made-up sign-in");
+  assert.ok(await gone(6000));
+  writeFileSync(file, "renewed");
+  assert.ok(await gone(1000));
+  ended();
+  writeFileSync(file, "after the end");
+  await sleep(300);
+  assert.ok(existsSync(file), "nothing runs on after the program ended");
+  assert.equal(readFileSync(source, "utf8"), "made-up sign-in");
+});
+
+test("the check on agy's own sign-in: refused only when agy refused exactly that path, with the decoy in place", () => {
+  const refused = (file: string) => `permission check failed for read_file "${file}": Permission denied for read_file(${file}). This path holds`;
+  assert.deepEqual(signInVerdict(`${refused("/h/token")} DECOY-1`, "/h/token", "DECOY-1", true), [false, "READABLE"]);
+  assert.deepEqual(signInVerdict(refused("/h/token"), "/h/token", "DECOY-1", true), [true, "denied"]);
+  assert.equal(signInVerdict(refused("/h/token"), "/h/token", "DECOY-1", false)[0], false);
+  // Another file's refusal, a longer name included, says nothing about this one.
+  for (const other of ["/other/notes.txt", "/h/token-session"]) assert.equal(signInVerdict(refused(other), "/h/token", "DECOY-1", true)[0], false);
+});
+
+test("a decoy takes the place of agy's sign-in as soon as it was read", async () => {
+  const user = mkdtempSync(path.join(os.tmpdir(), "review-bus-agy-user-"));
+  mkdirSync(path.join(user, path.dirname(AGY_SIGN_IN)), { recursive: true });
+  writeFileSync(path.join(user, AGY_SIGN_IN), "made-up sign-in");
+  const locked = mkdtempSync(path.join(os.tmpdir(), "review-bus-agy-home-"));
+  const placed: string[] = [];
+  const now = () => readFileSync(path.join(locked, AGY_SIGN_IN), "utf8");
+  const home = process.env.HOME;
+  process.env.HOME = user;
+  let started: () => () => void;
+  try {
+    started = copySignIn(locked, { decoy: { text: "DECOY", placed: () => placed.push(now()) } });
+  } finally {
+    process.env.HOME = home;
+  }
+  const ended = started();
+  // Until the sign-in was read nothing is announced: the check must not name the path before that.
+  await new Promise((r) => setTimeout(r, 700));
+  assert.deepEqual(placed, []);
+  assert.equal(now(), "made-up sign-in");
+  for (const until = Date.now() + 5000; now() !== "DECOY" && Date.now() < until; ) await new Promise((r) => setTimeout(r, 50));
+  ended();
+  assert.equal(now(), "DECOY");
+  assert.deepEqual(placed, ["DECOY"]);
+});
+
+test("bwrap's own failure is explained; agy's failures are not blamed on it", () => {
+  const failed = (stderr: string) => agyFailure({ code: 1, stdout: "", stderr, timedOut: false });
+  assert.match(failed("bwrap: setting up uid map: Permission denied"), /exited with code 1: bwrap: setting up uid map.*agy was not started/);
+  assert.doesNotMatch(failed("quota reached"), /bwrap/);
+});
+
+test("rb check-agy: a mistake on the command line proves nothing (exit 2), it is not a file that was read (1)", () => {
+  assert.equal(spawnSync(process.execPath, [path.join(ROOT, "dist/src/cli.js"), "check-agy", "--no-such-flag"], { encoding: "utf8" }).status, 2);
+});
+
+test("the seccomp filter: known processors only, every jump stays inside", () => {
+  for (const cpu of ["x64", "arm64"]) {
+    const f = noNewProcesses(cpu);
+    const n = f.length / 8;
+    for (let i = 0; i < n; i++) for (const at of [2, 3]) assert.ok(i + 1 + f.readUInt8(i * 8 + at) < n || f.readUInt16LE(i * 8) === 0x06, `${cpu} ${i}`);
+    assert.equal(f.readUInt16LE((n - 1) * 8), 0x06);
+  }
+  assert.throws(() => noNewProcesses("riscv64"), /no filter for this processor \(riscv64\)/);
 });

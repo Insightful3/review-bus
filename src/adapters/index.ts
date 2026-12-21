@@ -5,7 +5,7 @@ import path from "node:path";
 import type { AdapterConfig } from "../config.js";
 import { ReviewerOutput, reviewerOutputJsonSchema } from "../spec/reviewer-output.js";
 import { describeFailure, runProcess, type ProcResult } from "./run.js";
-import { lockToFolder } from "./agy-lock.js";
+import { lockToFolder, type Locked } from "./agy-lock.js";
 import { envWithoutGit } from "../env.js";
 import { absolutePath, CODEX_BASE_FILESYSTEM, codexReadProfile, locate } from "./codex-path.js";
 
@@ -461,23 +461,26 @@ export const AGY_INSTRUCTION =
 
 /**
  * Runs agy as a reviewer: locked to the review folder unless the config says "confine": false.
- * scripts/check-agy-isolation.mjs runs the same function.
+ * agy-check.ts runs the same function.
  */
 export async function runAgyProcess(
   cfg: AdapterConfig,
   instruction: string,
   schemaFile: string,
   opts: { model: string | null; effort: string | null; cwd: string; signal?: AbortSignal },
-  lockIt = lockToFolder,
+  lockIt: (command: string, folder: string, schemaFile: string) => Locked = lockToFolder,
 ): Promise<ProcResult> {
   const args = agyArgs(instruction, schemaFile, { ...opts, args: cfg.args });
   const run = { cwd: opts.cwd, stdin: "", timeoutMs: cfg.timeout_seconds * 1000, signal: opts.signal };
   if (!cfg.confine) return runProcess(cfg.command, args, run);
   const lock = lockIt(cfg.command, opts.cwd, schemaFile);
+  let ended: (() => void) | undefined;
   try {
+    ended = lock.started?.();
     // A shared agy server would do the reading outside the lock.
     return await runProcess(lock.command, [...lock.args, "--no-server", ...args], { ...run, env: lock.env, throwaway: lock.home });
   } finally {
+    ended?.();
     try {
       lock.release();
     } catch (err) {
@@ -525,6 +528,14 @@ export function agyAnswer(response: string): unknown {
   return undefined;
 }
 
+/** Added when bwrap itself failed: agy then never started, so nothing ran without the lock. */
+const BWRAP_HINT =
+  "The lock around agy (bwrap) could not be set up, so agy was not started. Some systems block user namespaces for ordinary programs; Ubuntu 24.04 needs an AppArmor profile for bwrap (see Antigravity as a reviewer in the README).";
+
+export function agyFailure(r: ProcResult): string {
+  return describeFailure("agy -p", r) + (/^bwrap: /m.test(r.stderr) ? `. ${BWRAP_HINT}` : "");
+}
+
 async function runAgy(cfg: AdapterConfig, job: ReviewJob): Promise<RawResult> {
   const schemaFile = path.join(job.outDir, `${job.reviewerName}.schema.json`);
   writeFileSync(schemaFile, JSON.stringify(job.schema ?? reviewerOutputJsonSchema()));
@@ -532,7 +543,7 @@ async function runAgy(cfg: AdapterConfig, job: ReviewJob): Promise<RawResult> {
   const r = await runAgyProcess(cfg, AGY_INSTRUCTION, schemaFile, job);
   writeFileSync(path.join(job.outDir, `${job.reviewerName}.out.json`), r.stdout);
   if (r.stderr.trim()) writeFileSync(path.join(job.outDir, `${job.reviewerName}.log.txt`), r.stderr);
-  if (r.code !== 0 || r.timedOut) throw new Error(describeFailure("agy -p", r));
+  if (r.code !== 0 || r.timedOut) throw new Error(agyFailure(r));
   let envelope: { status?: string; response?: string; error?: unknown; denied_actions?: { display_name?: string; action?: string }[] };
   try {
     envelope = JSON.parse(r.stdout);

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Antigravity reviewers are locked to their review folder on Linux too,** with `bwrap` (the `bubblewrap` package): agy gets its program, the review folder and a throwaway home folder, and nothing else exists for it. It cannot start any other process, not even a program from the project under review. Its sign-in is a copy that is removed seconds after agy has read it. Where `bwrap` is missing or blocked, the reviewer still fails and says why.
+- `rb check-agy` tests on your machine, with made-up files, whether an Antigravity reviewer can read outside its review folder. It replaces a script that only a clone of the repository had.
+
 ## 0.6.1 (2026-12-21)
 
 - **Antigravity reviewers are locked to their review folder on macOS.** Tested with made-up files, agy 1.6.1 could read the home folder, the temp folder and other reviews, so a document under review could have told it to. It now runs under the system's sandbox with a throwaway home folder: it reads the review folder and system files only, and starts no other program but the keychain tool that holds its sign-in. Needs agy 1.6.0 or newer.

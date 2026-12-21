@@ -22,8 +22,12 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       # pdftotext for PDF tests; Google Chrome for page tests is preinstalled on ubuntu-latest.
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils bubblewrap
+      # Ubuntu 24.04 blocks bwrap by default; the test of the Linux lock must run here, not be skipped.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       # Some tests make commits in throwaway repos.
       - run: git config --global user.name ci && git config --global user.email ci@example.com
       - run: npm ci
       - run: npm test
+        env:
+          REVIEW_BUS_REQUIRE_BWRAP: 1
