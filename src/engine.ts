@@ -12,7 +12,7 @@ import { computeBlocking, severityOf, wouldBlock, type PolicyOptions } from "./p
 import { baseName, loadRubric } from "./rubrics.js";
 import { describeArtifact, snapshotRound } from "./snapshot.js";
 import { checkPageUrl } from "./pages.js";
-import { asksWithoutFindings, NAME_A_FINDING, ReviewerOutput, reviewerOutputJsonSchema } from "./spec/reviewer-output.js";
+import { asksWithoutFindings, ReviewerOutput, UnnamedChanges, reviewerOutputJsonSchema } from "./spec/reviewer-output.js";
 import { newReviewId, Store } from "./store.js";
 import { checkEffort, resolveModelEffort, reviewerLabel, type ReviewerSpec } from "./settings.js";
 import type { ArtifactRef, AuthorInfo, Decision, Finding, FindingResponse, InlineDoc, Review, ReviewRequest, ReviewerRun, ReviewState, Round } from "./types.js";
@@ -1329,7 +1329,7 @@ export class Engine {
               signal,
             };
             let res = await runAdapter(cfg, job);
-            if (asksWithoutFindings(res.output)) res = await this.askAgain(review, rubricMeta, job, res.output, deadline);
+            if (asksWithoutFindings(res.output)) res = await this.askAgain(review, run, rubricMeta, job, res.output, deadline);
             writeFileSync(path.join(roundDir, `${run.name}.json`), JSON.stringify(res.output, null, 2));
             // Record what actually ran when the CLI reports it (SPEC 8a).
             if (res.reportedModel) Object.assign(run, { model: res.reportedModel, model_reported: true });
@@ -1356,16 +1356,19 @@ export class Engine {
    * other processes allow for it; what it may be sent is checked again first. Throws, so the reviewer
    * counts as failed, if that gives no usable answer either.
    */
-  private async askAgain(review: Review, rubricMeta: Record<string, unknown>, job: ReviewJob, first: ReviewerOutput, deadline: number): Promise<AdapterResult> {
+  private async askAgain(review: Review, run: ReviewerRun, rubricMeta: Record<string, unknown>, job: ReviewJob, first: ReviewerOutput, deadline: number): Promise<AdapterResult> {
     const name = job.reviewerName;
     const problem = "asked for changes without naming any";
     writeFileSync(path.join(internalDir(job.outDir), `${name}.unusable.json`), JSON.stringify(first, null, 2));
+    // Another process may have canceled the review: the saved state says so before the signal does.
+    let open = false;
     this.store.update(review.id, (r) => {
-      r.history.push({ at: now(), event: "unusable_answer", detail: `${name} ${problem}` });
+      open = r.state === "in_review" && r.rounds.at(-1)?.n === review.rounds.at(-1)?.n;
+      if (open) r.history.push({ at: now(), event: "unusable_answer", detail: `${name} ${problem}` });
     });
     // Saving can wait for the lock, so what follows is read after it: nothing may come between these
     // checks and sending the work again.
-    if (job.signal?.aborted) throw new Error("canceled");
+    if (!open || job.signal?.aborted) throw new Error("canceled");
     const current = this.configOrError();
     const meta = current instanceof Error ? {} : this.metaNow(review, current);
     // The prompt is the same one: confidential if the rubric it was built from was, whatever is saved now.
@@ -1373,6 +1376,8 @@ export class Engine {
     const refused = dispatchError(name);
     if (refused) throw new Error(`${problem}, and was not asked again: ${refused.replaceAll(/[;,]( so)? nothing was sent/g, "")}`);
     const cfg = adapterFor(name)!;
+    // The run is recorded under the vendor it was planned with, and the merge gate counts it as that one.
+    if (cfg.type !== run.adapter || cfg.vendor !== run.vendor) throw new Error(`${problem}, and was not asked again: its type or vendor changed in the config meanwhile`);
     const left = Math.floor((deadline - Date.now()) / 1000);
     if (left < 5) throw new Error(`${problem}, and its time (timeout_seconds) was used up, so it was not asked again`);
     let second: AdapterResult;
@@ -1409,9 +1414,16 @@ export class Engine {
 
   /** Merges the finished reviewers' findings, applies the policy and sets the review state. */
   private async finalize(id: string, n: number, signal: AbortSignal): Promise<void> {
-    const review = this.store.load(id);
-    const round = review.rounds.find((r) => r.n === n)!;
     const roundDir = this.store.roundDir(id, n);
+    // An unusable answer saved by a version before 0.7.1, in a round that waited for a pull reviewer.
+    const review = this.store.update(id, (r) => {
+      for (const run of r.rounds.find((x) => x.n === n)!.reviewers) {
+        if (run.status !== "done" || run.verdict !== "changes_requested") continue;
+        const saved = ReviewerOutput.parse(JSON.parse(readFileSync(path.join(roundDir, `${run.name}.json`), "utf8")));
+        if (asksWithoutFindings(saved)) Object.assign(run, { status: "failed", verdict: null, error: "asked for changes without naming any" });
+      }
+    });
+    const round = review.rounds.find((r) => r.n === n)!;
     const outputs = round.reviewers
       .filter((run) => run.status === "done")
       .map((run) => ({ run, output: ReviewerOutput.parse(JSON.parse(readFileSync(path.join(roundDir, `${run.name}.json`), "utf8"))) }));
@@ -1651,9 +1663,6 @@ export class Engine {
         throw new Error(`The answer does not match the reviewer output schema: ${parsed.error.issues.slice(0, 5).map((i) => `${i.path.join(".")} ${i.message}`).join("; ")}`);
       }
       output = parsed.data;
-      if (asksWithoutFindings(output)) {
-        throw new Error(NAME_A_FINDING);
-      }
     }
     this.get(id); // records a missed deadline first, so a late answer is refused below
     let n = 0;
@@ -1669,6 +1678,8 @@ export class Engine {
       if (run.status !== "running" || !run.claim || !safeEqual(run.claim.token_sha256, sha256(token))) {
         throw new Error(`No claim of "${reviewer}" on review ${id} round ${round.n} matches this token. Claim it first (review_claim).`);
       }
+      // After the claim is checked: the message says that it still stands.
+      if (output && asksWithoutFindings(output)) throw new UnnamedChanges();
       n = round.n;
       const t = now();
       if (output) {

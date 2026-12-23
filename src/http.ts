@@ -13,7 +13,7 @@ import path from "node:path";
 import type { Engine } from "./engine.js";
 import { createServer } from "./server.js";
 import { answerFromForm, INBOX_JS, renderAnswerAgain, renderClaimPage, renderError, renderInbox, renderLogin, renderReauth, renderReviewPage } from "./inbox.js";
-import { asksWithoutFindings, NAME_A_FINDING } from "./spec/reviewer-output.js";
+import { UnnamedChanges } from "./spec/reviewer-output.js";
 
 // rb.localhost: browsers resolve *.localhost to this machine, and a cookie set for it is not sent to
 // other services on localhost or 127.0.0.1 (cookies ignore ports, host names do not).
@@ -364,13 +364,14 @@ export async function startHttp(engine: Engine, opts: { port: number; host: stri
           const claimToken = form.get("claim_token") ?? "";
           const decline = (form.get("decline") ?? "").trim();
           const wait = { waitSeconds: engine.config.max_wait_seconds - 5 };
-          const output = answerFromForm(form);
-          // Checked here too, before anything is recorded: the person gets the form back as they sent it.
-          if (!decline && asksWithoutFindings(output)) {
-            send(res, 400, renderAnswerAgain(id, reviewer, form, NAME_A_FINDING));
+          try {
+            await engine.post(id, reviewer, claimToken, decline ? { decline } : { output: answerFromForm(form), model: null }, wait);
+          } catch (err) {
+            // The person gets the form back as they sent it: only the form holds the claim token.
+            if (!(err instanceof UnnamedChanges)) throw err;
+            send(res, 400, renderAnswerAgain(id, reviewer, form, err.message));
             return;
           }
-          await engine.post(id, reviewer, claimToken, decline ? { decline } : { output, model: null }, wait);
           res.writeHead(303, { location: `/inbox/review/${encodeURIComponent(id)}?msg=${encodeURIComponent(decline ? "Declined." : "Review sent.")}`, ...SECURITY_HEADERS });
           res.end();
           return;

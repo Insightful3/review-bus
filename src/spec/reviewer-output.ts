@@ -39,15 +39,18 @@ export const ReviewerOutput = z.strictObject({
 
 export type ReviewerOutput = z.infer<typeof ReviewerOutput>;
 
-/** What a pull reviewer is told about such an answer. */
-export const NAME_A_FINDING =
-  "The answer asks for changes but has no finding, so the author would not know what to change. Add at least one finding, or answer approve or comment. Nothing was recorded; the claim still stands.";
+/** A pull reviewer's answer that asks for changes but names none, on a claim that is still good. */
+export class UnnamedChanges extends Error {
+  constructor() {
+    super("The answer asks for changes but has no finding, so the author would not know what to change. Add at least one finding, or answer approve or comment. Nothing was recorded; the claim still stands.");
+  }
+}
 
 /**
  * An answer that asks for changes but names none. It cannot be used: the author has nothing to act
  * on, and the review's state, which follows from the findings, would say approved.
  */
-export const asksWithoutFindings = (o: { verdict: string; findings: unknown[] }): boolean => o.verdict === "changes_requested" && o.findings.length === 0;
+export const asksWithoutFindings = (o: ReviewerOutput): boolean => o.verdict === "changes_requested" && o.findings.length === 0;
 // The input type: repeats may be missing (older answers, fakes); parsing fills it with null.
 export type ReviewerFinding = z.input<typeof ReviewerFinding>;
 export type LikelihoodT = z.infer<typeof Likelihood>;

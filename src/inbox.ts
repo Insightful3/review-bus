@@ -251,7 +251,7 @@ export const INBOX_JS = `document.getElementById("add-finding")?.addEventListene
 `;
 
 /** Builds reviewer output JSON from the answer form; rows without a claim are skipped. */
-export function answerFromForm(form: URLSearchParams): { verdict: string; summary: string; findings: unknown[] } {
+export function answerFromForm(form: URLSearchParams): unknown {
   const all = (k: string) => form.getAll(k);
   const claims = all("f_claim");
   const pick = (k: string, i: number) => (all(k)[i] ?? "").trim();

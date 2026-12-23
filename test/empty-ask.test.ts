@@ -145,6 +145,46 @@ test("an approval taken back while the first answer is saved: the work is not se
   assert.equal(r.state, "failed");
 });
 
+test("a reviewer moved to another vendor meanwhile is not asked again: the gate would credit the old one", async () => {
+  const e = engine("moved");
+  whenSaved(e, () => editConfig("moved", (c) => ((c.adapters as Record<string, { vendor?: string }>).once.vendor = "anthropic")));
+  const r = await review(e, fixed, "once");
+  assert.equal(calls(e, r), 1);
+  assert.match(run(r, "once").error!, /its type or vendor changed in the config meanwhile$/);
+  assert.equal(r.state, "failed");
+});
+
+test("a review canceled by another process is not sent again", async () => {
+  const e = engine("canceled");
+  const other = new Engine(loadConfig(path.join(tmp, "canceled.json")));
+  const update = e.store.update.bind(e.store);
+  // The cancel is saved just before the unusable answer is, well before the runner's next look at the state.
+  e.store.update = (id, change) => {
+    if (existsSync(path.join(e.store.roundDir(id, 1), "internal", "always.unusable.json"))) {
+      e.store.update = update;
+      other.cancel(id);
+    }
+    return update(id, change);
+  };
+  const r = await review(e, fixed, "always");
+  assert.equal(calls(e, r), 1);
+  assert.equal(r.state, "canceled");
+  assert.ok(!r.history.some((h) => h.event === "unusable_answer"));
+});
+
+test("an unusable answer saved before 0.7.1 does not let a waiting round end approved", async () => {
+  const e = engine("upgrade");
+  const s = await e.submit({ artifact: { path: fixed }, pages: [], rubric: "proposal", intent: "x", assumptions: [], criteria: [], reviewers: [{ name: "fake" }, { name: "person" }], stage: "pre-merge" }, PERSON, 10);
+  // As 0.7.0 left it: the reviewer done, its empty request for changes saved, a person still to answer.
+  writeFileSync(path.join(e.store.roundDir(s.id, 1), "fake.json"), JSON.stringify({ verdict: "changes_requested", summary: "lantern oblique marmalade", findings: [] }));
+  e.store.update(s.id, (r) => void (run(r, "fake").verdict = "changes_requested"));
+  const later = new Engine(loadConfig(path.join(tmp, "upgrade.json")));
+  const work = later.claim(s.id, "person", { by: "Ana", client: null });
+  const done = await later.post(s.id, "person", work.token, { output: { verdict: "approve", summary: "Fine.", findings: [] } });
+  assert.deepEqual([done.state, run(done, "fake").status, run(done, "person").status], ["failed", "failed", "done"]);
+  assert.equal(run(done, "fake").error, "asked for changes without naming any");
+});
+
 test("the time saving takes counts: with too little left, the work is not sent again", async () => {
   const e = engine("late");
   editConfig("late", (c) => ((c.adapters as Record<string, { timeout_seconds: number }>).always.timeout_seconds = 6));
@@ -181,6 +221,8 @@ test("a pull reviewer's answer of that shape is refused, and the claim stays", a
   const work = e.claim(s.id, "person", { by: "Ana", client: null });
   await assert.rejects(e.post(s.id, "person", work.token, { output: { verdict: "changes_requested", summary: "The price looks off.", findings: [] } }), /asks for changes but has no finding.*the claim still stands/);
   assert.equal(e.get(s.id).state, "in_review");
+  // On a claim that is gone the answer says that, not that the claim still stands.
+  await assert.rejects(e.post(s.id, "person", "x".repeat(64), { output: { verdict: "changes_requested", summary: "x", findings: [] } }), /No claim of "person"/);
   const done = await e.post(s.id, "person", work.token, { output: { verdict: "comment", summary: "The price looks off.", findings: [] } });
   assert.equal(done.state, "approved");
 });
