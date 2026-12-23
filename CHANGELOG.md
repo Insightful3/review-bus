@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 (2026-12-23)
 
 - **Fixed: a review could end as approved although a reviewer asked for changes.** That happened when the reviewer named no finding, because the state follows from the findings (seen once: a valid answer whose summary was random words). Such a reviewer is now asked once more in the same round, within its `timeout_seconds`. If that gives no usable answer either, it counts as failed with the reason, and the review is not approved. The other reviewers' answers stay.
 - A person or agent that answers as a pull reviewer cannot send such an answer: it is refused with an explanation, and the claim stays. The web inbox gives the form back with everything that was typed.
