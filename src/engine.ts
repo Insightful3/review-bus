@@ -16,7 +16,7 @@ import { checkPageUrl } from "./pages.js";
 import { asksWithoutFindings, ReviewerOutput, UnnamedChanges, reviewerOutputJsonSchema } from "./spec/reviewer-output.js";
 import { newReviewId, Store } from "./store.js";
 import { checkEffort, resolveModelEffort, reviewerLabel, type ReviewerSpec } from "./settings.js";
-import type { ArtifactRef, AuthorInfo, Decision, Finding, FindingResponse, InlineDoc, Review, ReviewRequest, ReviewerRun, ReviewState, Round } from "./types.js";
+import type { ArtifactRef, AuthorInfo, Decision, Finding, FindingResponse, InlineDoc, Review, ReviewRequest, ReviewerRun, ReviewState, Round, Snapshot } from "./types.js";
 import { inlineName, inlinePaths, isInline, writeInline } from "./inline.js";
 import { decide, gateFacts, history, readOutcomes, recordOutcome, type GateRecord, type GateRequest, type Outcome } from "./gate.js";
 import { FULL_COMMIT, plainRemote, refuseHiddenAsync } from "./git.js";
@@ -1481,7 +1481,7 @@ export class Engine {
       later_round: n >= 2 && laterRounds(round) === "stricter",
     };
     // The merge model sees quotes: approvals as the rubric is now (confidential if it became so).
-    const { merged, merge } = await this.merge(raised, review.request.rubric, review.rubric_meta, roundDir, signal, (f) => wouldBlock(f, policy), review);
+    const { merged, merge } = await this.merge(raised, review.request.rubric, review.rubric_meta, roundDir, signal, (f) => wouldBlock(f, policy), review, round.snapshot);
     const findings: Finding[] = merged.map((m, i) => ({
       ...m.finding,
       finding_id: `r${n}.f${i + 1}`,
@@ -1511,7 +1511,7 @@ export class Engine {
     // between reviewers, or an id that was not shown) keeps the ordinary rule.
     const candidates = findings.filter((f, i) => merged[i].unmarked && wouldBlock(asPolicy(f), policy));
     const shownAll = shownDecisions(review.rounds, n, history);
-    const repeatCheck = targets.size && candidates.length ? await this.repeatCheck(candidates, targets, shownAll, review, roundDir, signal) : null;
+    const repeatCheck = targets.size && candidates.length ? await this.repeatCheck(candidates, targets, shownAll, review, roundDir, signal, round.snapshot) : null;
     for (const [f, d] of repeatCheck?.matches ?? []) f.repeat = { of: d.ref, by: "model", status: d.status, reason: d.reason };
     const blocking = computeBlocking(findings.map(asPolicy), policy);
     findings.forEach((f, i) => {
@@ -1906,6 +1906,7 @@ export class Engine {
     review: Review,
     roundDir: string,
     signal: AbortSignal,
+    snapshot: Snapshot,
   ): Promise<{ matches: [Finding, Decision][]; record: NonNullable<Round["repeat_check"]> }> {
     const none = (error: string | null, by: string | null = null) => ({ matches: [] as [Finding, Decision][], record: { by, found: 0, error } });
     let current: Config;
@@ -1913,6 +1914,8 @@ export class Engine {
     try {
       current = this.currentConfig();
       allowed = this.allowedReviewers(review.request.rubric, this.metaNow(review, current), current);
+      const hidden = hiddenSince(snapshot, current.hidden_paths, this.store.dir(review.id));
+      if (hidden) throw new Error(hidden);
     } catch (err) {
       return none((err as Error).message);
     }
@@ -1957,6 +1960,8 @@ export class Engine {
     signal: AbortSignal,
     canBlock: CanBlock,
     review?: Review,
+    /** Of the round the findings are from: a newer one may have started meanwhile. */
+    snapshot?: Snapshot,
   ): Promise<{ merged: Merged[]; merge: NonNullable<Round["merge"]> }> {
     const reviewers = new Set(raised.map((r) => r.reviewer));
     if (reviewers.size < 2) return { merged: mergeFindings(raised, canBlock), merge: { method: "none", by: null, error: null } };
@@ -1969,6 +1974,9 @@ export class Engine {
       const meta = review ? this.metaNow(review, current) : rubricMeta;
       // Throws for a confidential rubric whose approval entry was removed: then no model sees it.
       allowed = this.allowedReviewers(rubricName, meta, current);
+      // The findings may quote a file that is hidden since the reviewers got it.
+      const hidden = review && snapshot ? hiddenSince(snapshot, current.hidden_paths, this.store.dir(review.id)) : null;
+      if (hidden) throw new Error(hidden);
     } catch (err) {
       return { merged: mergeFindings(raised, canBlock), merge: { method: "rules", by: null, error: (err as Error).message } };
     }

@@ -129,13 +129,19 @@ For a git change, reviewers get a copy of the whole project, not only the change
 
 - `folder` is a clone of the repository on this machine. The entry also counts for its worktrees, for every other clone with the same history or one of the same remotes, after someone changes the remote, and for a copy with a new history that still has at least half of the hidden files in their places. Without a clone here, give `first_commits` (from `git rev-list --max-parents=0 HEAD`), and optionally `remote`.
 - `paths` are folders or files from the repository's top folder, without wildcards. Upper and lower case make no difference.
-- They are left out of everything a reviewer gets: the project copy, the patch, the prompt, the lock file summaries and the submodules. So is a file moved from or to such a path, any file with exactly the content a hidden one has or had in an earlier commit, and `.gitmodules` when it names a hidden path. Submitting a hidden file as a document, a related document or a rubric is refused, also through a link, and so is an exact copy of one as a document.
+- They are left out of everything a reviewer gets: the project copy, the patch, the prompt, the lock file summaries and the submodules. So is a file moved from or to such a path, any file with exactly the content a hidden one has now (in this clone or in `folder`) or had in an earlier commit, and `.gitmodules` when it names a hidden path. Submitting a hidden file as a document, a related document or a rubric is refused, also through a link, and so is an exact copy of one as a document.
 - Reviewers are told how many changed files are missing, not which. You see the paths in the result, and the merge gate always sends such a change to a person.
-- Where review-bus cannot tell whether an entry applies (a shallow clone, one with `info/grafts`, a `folder` that is gone), it sends nothing and says why.
+- Where review-bus cannot tell whether an entry applies (a shallow clone, one with `info/grafts`, a `folder` that is gone and no `first_commits`), it sends nothing and says why.
 
 `rb hidden <folder>` shows what is kept from reviewers in a repository, and paths that match no file. The list is only read from your config, never from the repository or the agent that submits, and it is read again before each round. Files that git ignores are never part of a git review and need no entry.
 
 What it cannot catch: text an agent copies out of a hidden file into another file, a page or its message; a hidden path that other files mention; a copy that was changed on the way, unless git sees it as a rename; a new repository made from the project with a new history and most hidden files moved or changed; a document that is an edited copy, or a copy in another format; and what earlier rounds or reviews already quoted.
+
+It guards against mistakes and ordinary agents, not against one that is trying to get a hidden file out: such an agent could simply paste the text. Known ways around it:
+
+- changing a file or a link and putting it back in the very moment it is read (a changed file, or a link to a rubric);
+- removing the repository's remote after the review, if that remote was the only thing an entry added later could recognise it by;
+- a hard link outside the repository, when the entry has only `first_commits` and no `folder` to compare with.
 
 ## Connect an author agent
 

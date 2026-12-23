@@ -2,12 +2,13 @@
 // repository was cloned, moved or renamed. Made-up project and names only; "ZEPHYR" marks what must stay out.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "../src/config.js";
+import { hiddenReport } from "../src/git.js";
 import { filterProject } from "../src/hidden.js";
 import { startHttp } from "../src/http.js";
 import { snapshotRound } from "../src/snapshot.js";
@@ -58,7 +59,8 @@ function writeConfig(name: string, hidden_paths: Rule[]): string {
     JSON.stringify({
       storage: { documents: path.join(tmp, `reviews-${name}`) },
       hidden_paths,
-      adapters: { fake: fake(), once: fake(["--empty-ask=1"]), person: { type: "pull" }, native: { type: "codex-review", command: codex, timeout_seconds: 30 } },
+      merge_with: { adapter: "merger" },
+      adapters: { merger: { ...fake(), args: [path.join(ROOT, "test/fake-merger.mjs")] }, fake: fake(), once: fake(["--empty-ask=1"]), person: { type: "pull" }, native: { type: "codex-review", command: codex, timeout_seconds: 30 } },
     }),
   );
   return file;
@@ -106,7 +108,8 @@ describe("hidden_paths", { concurrency: 3 }, () => {
     assert.deepEqual(readdirSync(path.join(repo, ".git"), { recursive: true }).sort(), before);
     assertKept(e, r);
     assert.deepEqual(names(r), ["M src/app.js"]);
-    assert.deepEqual(git(r).hidden, { paths: ["docs/internal"], changed: 0, files: 2, unmatched: [] });
+    const { entries, ...hidden } = git(r).hidden!;
+    assert.deepEqual([hidden, entries.length], [{ paths: ["docs/internal"], changed: 0, files: 2, unmatched: [] }, 1]);
     const round = e.store.roundDir(r.id, 1);
     assert.equal(readFileSync(path.join(round, "change.patch"), "utf8"), sh(repo, "diff", "--binary", "main", head));
     // An empty file elsewhere is not taken for the hidden empty one.
@@ -336,7 +339,7 @@ describe("hidden_paths", { concurrency: 3 }, () => {
     put(repo, { "src/app.js": "export const x = 2;\n" });
     const dir = path.join(tmp, "race-round");
     mkdirSync(dir);
-    const f = filterProject(repo, ["docs/internal"], [sh(repo, "rev-parse", "HEAD").trim()], "4b825dc642cb6eb9a060e54bf8d69288fbee4904", [], dir);
+    const f = filterProject(repo, { paths: ["docs/internal"], entries: [] }, [sh(repo, "rev-parse", "HEAD").trim()], "4b825dc642cb6eb9a060e54bf8d69288fbee4904", [], dir);
     try {
       put(repo, { "docs/internal/late.md": "ZEPHYR late\n" });
       sh(repo, "add", "-A");
@@ -431,6 +434,113 @@ describe("hidden_paths", { concurrency: 3 }, () => {
     assert.throws(() => e.claim(waiting.id, "person", { by: "Ana", client: null }), /hidden_paths in the config now covers more/);
     const stops = e.gate({ review_id: r.id, repo: "https://git.example/northwind/other.git", pr: "7", target: "main", target_sha: main, head, author: "anthropic" }).stops;
     assert.match(stops.join("\n"), /changed file\(s\) are kept from reviewers by hidden_paths added since the review/);
+  });
+
+  test("another clone: an exact copy of a hidden file that was never committed", async () => {
+    const repo = project("two-clones");
+    sh(tmp, "clone", "-q", repo, "two-clones-other");
+    const other = path.join(tmp, "two-clones-other");
+    put(repo, { "docs/internal/new.md": "ZEPHYR contract\n" });
+    put(other, { "src/app.js": "export const x = 2;\n", "src/pasted.md": "ZEPHYR contract\n" });
+    const e = engine("two-clones", [{ folder: repo, paths: ["docs/internal"] }]);
+    const r = await review(e, uncommitted(other));
+    assertKept(e, r, /ZEPHYR|pasted/);
+    assert.deepEqual([names(r), git(r).hidden!.changed], [["M src/app.js"], 1]);
+    // Copied while the entry had no folder to compare with: not handed out once it has one.
+    const first = sh(repo, "rev-list", "--max-parents=0", "HEAD").trim();
+    writeConfig("two-clones", [{ first_commits: [first], paths: ["docs/internal"] }]);
+    const waiting = await review(e, uncommitted(other), ["person"]);
+    assert.match(roundText(e, waiting), /ZEPHYR contract/);
+    writeConfig("two-clones", [{ folder: repo, first_commits: [first], paths: ["docs/internal"] }]);
+    assert.throws(() => e.claim(waiting.id, "person", { by: "Ana", client: null }), /hidden_paths in the config now covers more of this work/);
+  });
+
+  test("a hidden folder that cannot be opened stops the review; another one does not", { skip: process.getuid?.() === 0 && "root opens every folder" }, async () => {
+    const repo = project("locked");
+    put(repo, { "docs/internal/closed/plan.md": "ZEPHYR closed\n", "src/closed/x.md": "x\n", "src/app.js": "export const x = 2;\n" });
+    const page = path.join(tmp, "locked-page");
+    put(page, { "copy.md": "ZEPHYR closed\n" });
+    const e = engine("locked", [{ folder: repo, paths: ["docs/internal"] }]);
+    const inside = path.join(repo, "docs/internal/closed");
+    const beside = path.join(repo, "src/closed");
+    try {
+      chmodSync(inside, 0);
+      await assert.rejects(review(e, { path: path.join(page, "copy.md") }), /docs\/internal\/closed in .* cannot be read/);
+      chmodSync(inside, 0o755);
+      chmodSync(beside, 0);
+      await assert.rejects(review(e, { path: path.join(page, "copy.md") }), /has the content of a file that hidden_paths/);
+    } finally {
+      chmodSync(inside, 0o755);
+      chmodSync(beside, 0o755);
+    }
+  });
+
+  test("a path spelled in another Unicode form than git has it: files moved out of it earlier stay hidden", async () => {
+    const repo = project("unicode", { "docs/caf\u00e9/menu.md": "ZEPHYR menu\n", "docs/\u212aelvin/menu.md": "ZEPHYR kelvin menu\n" });
+    renameSync(path.join(repo, "docs/caf\u00e9/menu.md"), path.join(repo, "src/menu.md"));
+    renameSync(path.join(repo, "docs/\u212aelvin/menu.md"), path.join(repo, "src/menu2.md"));
+    commit(repo, "moved");
+    for (const name of ["cafe\u0301", "CAF\u00c9"]) {
+      const e = engine("unicode", [{ folder: repo, paths: ["docs/internal", `docs/${name}`, name.startsWith("c") ? "docs/kelvin" : "docs/\u212aelvin"] }]);
+      assertKept(e, await review(e, { git: { repo, mode: "all" } }), /ZEPHYR|menu/);
+    }
+  });
+
+  test("documents outside any repository are not sent while an entry's folder cannot be compared", async () => {
+    const repo = project("unusable");
+    sh(tmp, "clone", "-q", "--depth", "1", `file://${repo}`, "unusable-shallow");
+    const page = path.join(tmp, "unusable-page");
+    put(page, { "fine.md": "An open page.\n" });
+    const doc = { path: path.join(page, "fine.md") };
+    const folders: [string, RegExp][] = [
+      [path.join(tmp, "unusable-gone"), /unusable-gone does not exist.*Nothing was sent/],
+      [path.join(repo, "docs"), /is not the top folder of a git repository/],
+      [page, /is not the top folder of a git repository/],
+    ];
+    for (const [folder, why] of folders) await assert.rejects(review(engine("unusable", [{ folder, paths: ["docs/internal"] }]), doc), why);
+    // One commit is a whole history; with a second one the clone is cut off.
+    put(repo, { "src/app.js": "export const x = 2;\n" });
+    commit(repo);
+    sh(tmp, "clone", "-q", "--depth", "1", `file://${repo}`, "unusable-cut");
+    await assert.rejects(review(engine("unusable", [{ folder: path.join(tmp, "unusable-cut"), paths: ["docs/internal"] }]), doc), /is a shallow clone/);
+    const first = sh(repo, "rev-list", "--max-parents=0", "HEAD").trim();
+    const known = engine("unusable", [{ folder: path.join(tmp, "unusable-gone"), first_commits: [first], paths: ["docs/internal"] }]);
+    assert.equal((await review(known, doc)).rounds.length, 1);
+  });
+
+  test("a .gitmodules that is a link, also one that leads nowhere, is read as the link it is", async () => {
+    const repo = project("modules-link");
+    symlinkSync("no/such/file", path.join(repo, ".gitmodules"));
+    // Git itself refuses to commit or copy such a link, so rb hidden is where it can turn up.
+    const rules = loadConfig(writeConfig("modules-link", [{ folder: repo, paths: ["docs/internal"] }])).hidden_paths;
+    assert.match(hiddenReport(repo, rules), /docs\/internal: 2 file\(s\)$/);
+  });
+
+  test("findings are not given to the merge model once the work they quote is hidden", async () => {
+    const repo = project("merging", { "docs/proposal.md": readFileSync(path.join(ROOT, "test/fixtures/proposal-bluefin.md"), "utf8") });
+    const e = engine("merging", []);
+    const artifact = { path: path.join(repo, "docs/proposal.md") };
+    // The person finds what the other reviewer found.
+    const answer = async (id: string, n: number) => {
+      const work = e.claim(id, "person", { by: "Ana", client: null });
+      const file = path.join(e.store.roundDir(id, n), "fake.json");
+      while (!existsSync(file)) await new Promise((next) => setTimeout(next, 20));
+      return () => e.post(id, "person", work.token, { output: JSON.parse(readFileSync(file, "utf8")) }, { waitSeconds: 20 });
+    };
+    const { id } = await review(e, artifact, ["fake", "person"]);
+    await (await answer(id, 1))();
+    await e.settled(id);
+    const first = e.get(id).rounds[0];
+    assert.equal(first.merge?.method, "model");
+    await e.respond(id, first.findings.map((f) => ({ finding_id: f.finding_id, status: "rejected" as const, note: "Agreed with the client." })), { resubmit: true });
+    const post = await answer(id, 2);
+    writeConfig("merging", [{ folder: repo, paths: ["docs"] }]);
+    await post();
+    await e.settled(id);
+    const second = e.get(id).rounds[1];
+    assert.equal(second.merge?.method, "rules");
+    assert.match(second.merge?.error ?? "", /hidden_paths in the config now covers more/);
+    assert.match(second.repeat_check?.error ?? "", /hidden_paths in the config now covers more/);
   });
 
   test("a rubric from a hidden folder is refused", async () => {

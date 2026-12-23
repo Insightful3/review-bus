@@ -62,17 +62,23 @@ const usesSha256 = (root: string) => line(gitBuf(root, ["rev-parse", "--show-obj
 /** The id git gives a content, in one of its two formats. */
 const blobId = (data: Buffer, sha256: boolean) => createHash(sha256 ? "sha256" : "sha1").update(`blob ${data.length}\0`).update(data).digest("hex");
 
-/** The id of what a name (Latin-1, see below) holds in the working tree now; null when it is no file. */
-function onDisk(root: string, name: string, sha256: boolean): string | null {
+/** What a name (Latin-1, see below) holds in the working tree now, for a link where it points; null when it is no file. */
+function contentOnDisk(root: string, name: string): Buffer | null {
   const file = Buffer.concat([Buffer.from(`${root}/`), Buffer.from(name, "latin1")]);
   const st = lstatSync(file, { throwIfNoEntry: false });
-  if (st?.isSymbolicLink()) return blobId(readlinkSync(file, { encoding: "buffer" }), sha256);
-  return st?.isFile() ? blobId(readFileSync(file), sha256) : null;
+  if (st?.isSymbolicLink()) return readlinkSync(file, { encoding: "buffer" });
+  return st?.isFile() ? readFileSync(file) : null;
+}
+function onDisk(root: string, name: string, sha256: boolean): string | null {
+  const data = contentOnDisk(root, name);
+  return data && blobId(data, sha256);
 }
 
-/** For git: the paths and all under them in any case. A little too much (any letters for non-ASCII ones), so isUnder decides. */
+/**
+ * For git: the paths and all under them in any case and Unicode form. A little too much, so isUnder decides: a star stands
+ * for non-ASCII letters, and for k and i, which norm also makes of the Kelvin sign and the dotted capital I. */
 const pathspecs = (paths: string[]) =>
-  paths.map((p) => p.replace(/[\\*?[\]]/g, "\\$&").replace(/[^\x00-\x7f]+/g, "*")).flatMap((p) => [`:(top,icase,glob)${p}`, `:(top,icase,glob)${p}/**`]);
+  paths.map((p) => p.normalize("NFC").replace(/[\\*?[\]]/g, "\\$&").replace(/k|i?[^\x00-\x7f]+/gi, "*")).flatMap((p) => [`:(top,icase,glob)${p}`, `:(top,icase,glob)${p}/**`]);
 
 /** The files under the paths with every content they have now: in the index, HEAD, the commits given and on disk, ignored ones too. */
 function filesUnder(root: string, paths: string[], revs: string[], sha256 = usesSha256(root)): Map<string, Set<string>> {
@@ -86,25 +92,34 @@ function filesUnder(root: string, paths: string[], revs: string[], sha256 = uses
     if (e.mode === GITLINK || !isUnder(asText(e.path), paths)) continue;
     add(e.path, same ? e.id : blobId(gitBuf(root, ["cat-file", "blob", e.id]), sha256));
   }
-  for (const name of fields(gitBuf(root, ["ls-files", "-z", "--cached", "--others", "--", ...pathspecs(paths)]))) {
+  const onDiskNow = runGit(root, ["ls-files", "-z", "--cached", "--others", "--", ...pathspecs(paths)], { maxBuffer: 512 * 1024 * 1024, env: { LC_ALL: "C" } });
+  if (onDiskNow.error || onDiskNow.status !== 0) throw new Error(`hidden_paths: the files of ${root} could not be listed: ${onDiskNow.error?.message ?? onDiskNow.stderr.toString().trim()}`);
+  // Git only warns about a folder it cannot open: hidden files in there could not be compared with anything.
+  for (const [, dir] of onDiskNow.stderr.toString().matchAll(/could not open directory '(.*?)\/?'/g)) {
+    if (isUnder(dir, paths) || paths.some((p) => isUnder(p, [dir]))) throw new Error(`hidden_paths: the folder ${dir} in ${root} cannot be read, so its files cannot be told apart from others. Nothing was sent.`);
+  }
+  for (const name of fields(onDiskNow.stdout)) {
     if (isUnder(asText(name), paths)) add(name, onDisk(root, name, sha256));
   }
   return found;
 }
 
 /** Every content a file under the paths has now or had in any commit: a file moved out long ago still has it. */
-function contentsUnder(root: string, paths: string[], revs: string[] = []): Set<string> {
-  const ids = new Set([...filesUnder(root, paths, revs).values()].flatMap((x) => [...x]));
+function contentsUnder(root: string, paths: string[], revs: string[] = [], sha256 = usesSha256(root)): Set<string> {
+  const ids = new Set([...filesUnder(root, paths, revs, sha256).values()].flatMap((x) => [...x]));
+  const same = usesSha256(root) === sha256;
+  const add = (id: string) => {
+    if (!/^0+$/.test(id) && !EMPTY_FILES.has(id)) ids.add(same ? id : blobId(gitBuf(root, ["cat-file", "blob", id]), sha256));
+  };
   const how = ["--full-history", "--diff-merges=separate", "--root", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-relative", "--no-show-signature", "--format="];
   const log = fields(gitBuf(root, ["log", "--all", ...headOf(root), ...revs, ...how, "--", ...pathspecs(paths)]));
   for (let i = 0; i < log.length; i += 2) {
     const [before, after, from, to] = log[i].replace(/^\n+:?|^:/, "").split(" ");
     if (!/^[0-9a-f]{40,64}$/.test(to ?? "") || log[i + 1] === undefined) throw new Error(`hidden_paths: the history of ${root} could not be read.`);
     if (!isUnder(asText(log[i + 1]), paths)) continue;
-    if (before !== GITLINK) ids.add(from);
-    if (after !== GITLINK) ids.add(to);
+    if (before !== GITLINK) add(from);
+    if (after !== GITLINK) add(to);
   }
-  for (const id of ids) if (/^0+$/.test(id) || EMPTY_FILES.has(id)) ids.delete(id);
   return ids;
 }
 
@@ -123,52 +138,46 @@ function holdsSame(root: string, revs: string[], folder: string, paths: string[]
 
 const meets = (a: Set<string>, b: Iterable<string>) => [...b].some((x) => a.has(x));
 
+/** An entry's folder with links resolved, and what keeps its files or first commits from being known. */
+function folderOf(rule: HiddenRule): { folder: string | null; roots: Set<string> | null; problem: string } {
+  const none = (problem: string) => ({ folder: null, roots: null, problem });
+  if (!rule.folder) return none("");
+  const folder = existsSync(rule.folder) ? realpathSync(rule.folder) : null;
+  if (!folder) return none(`folder ${rule.folder} does not exist`);
+  const top = topOf(folder);
+  if (!top || realpathSync(top) !== folder) return none(`folder ${rule.folder} is not the top folder of a git repository`);
+  const roots = firstCommits(folder);
+  return { folder, roots, problem: roots ? "" : `folder ${rule.folder} is a shallow clone (or has info/grafts), so its first commits are not known` };
+}
+const unusable = (problem: string) => new Error(`hidden_paths in the config: ${problem}. Correct the entry or give its first_commits. Nothing was sent.`);
+
 /**
- * The paths of every entry that is about the repository at root. An entry is, when any of its marks
- * fits: the folder (or a worktree of the same clone), a remote, a first commit of its history, or
- * the same hidden files in the same places, so a changed remote, another clone or a rewritten
- * history changes nothing. Throws when that cannot be told: then nothing may be sent.
+ * The entries that are about the repository at root. An entry is, when any of its marks fits: the
+ * folder (or a worktree of the same clone), a remote, a first commit of its history, or the same
+ * hidden files in the same places, so a changed remote, another clone or a rewritten history
+ * changes nothing. Throws when that cannot be told: then nothing may be sent.
  */
-function ownPaths(root: string, rules: HiddenRule[], revs: string[] = []): string[] {
-  const found = new Set<string>();
+function entriesAbout(root: string, rules: HiddenRule[], revs: string[] = []): HiddenRule[] {
   const top = realpathSync(root);
   const common = commonDir(root);
   const remotes = remotesOf(root);
   let own: Set<string> | null | undefined; // read once, and only when needed
-  for (const rule of rules) {
-    if (rule.paths.every((p) => found.has(p))) continue;
-    const known = new Set(rule.first_commits);
+  return rules.filter((rule) => {
+    const { folder, roots, problem } = folderOf(rule);
+    if (folder && (folder === top || commonDir(folder) === common)) return true;
     const marks = new Set(rule.remote ? [repoIdentity(rule.remote).toLowerCase()] : []);
-    let applies = false;
-    let problem = "";
-    if (rule.folder) {
-      const folder = existsSync(rule.folder) ? realpathSync(rule.folder) : null;
-      const itsTop = folder ? topOf(folder) : null;
-      if (!folder) problem = `folder ${rule.folder} does not exist`;
-      else if (!itsTop || realpathSync(itsTop) !== folder) problem = `folder ${rule.folder} is not the top folder of a git repository`;
-      else {
-        applies = folder === top || commonDir(folder) === common;
-        if (!applies) {
-          for (const r of remotesOf(folder)) marks.add(r);
-          const roots = firstCommits(folder);
-          for (const c of roots ?? []) known.add(c);
-          if (!roots) problem = `folder ${rule.folder} is a shallow clone (or has info/grafts), so its first commits are not known`;
-          applies = holdsSame(root, revs, folder, rule.paths);
-        }
-      }
-    }
-    applies ||= meets(remotes, marks);
-    if (!applies) {
-      // Without first commits only the remote would tell repositories apart, and anyone can change that.
-      if (!known.size) throw new Error(`hidden_paths in the config: ${problem || `folder ${rule.folder} has no commits`}. Correct the entry or give its first_commits. Nothing was sent.`);
-      own = own === undefined ? firstCommits(root, revs) : own;
-      if (!own) throw new Error(`${root} is a shallow clone (or has info/grafts), so it cannot be told whether hidden_paths in the config apply to it. Fetch its full history (git fetch --unshallow). Nothing was sent.`);
-      applies = meets(own, known);
-    }
-    if (applies) for (const p of rule.paths) found.add(p);
-  }
-  return [...found].sort();
+    if (folder) for (const r of remotesOf(folder)) marks.add(r);
+    if (meets(remotes, marks) || (folder && holdsSame(root, revs, folder, rule.paths))) return true;
+    const known = new Set([...rule.first_commits, ...(roots ?? [])]);
+    // Without first commits only the remote would tell repositories apart, and anyone can change that.
+    if (!known.size) throw unusable(problem || `folder ${rule.folder} has no commits`);
+    own = own === undefined ? firstCommits(root, revs) : own;
+    if (!own) throw new Error(`${root} is a shallow clone (or has info/grafts), so it cannot be told whether hidden_paths in the config apply to it. Fetch its full history (git fetch --unshallow). Nothing was sent.`);
+    return meets(own, known);
+  });
 }
+const pathsOf = (entries: HiddenRule[]) => [...new Set(entries.flatMap((r) => r.paths))].sort();
+const ownPaths = (root: string, rules: HiddenRule[], revs: string[] = []) => pathsOf(entriesAbout(root, rules, revs));
 
 /** The repository a folder or file lies in and its path there; null outside any. A place that is gone counts by its nearest folder. */
 function repositoryOf(place: string): { top: string; rel: string } | null {
@@ -200,17 +209,28 @@ function repositoriesAround(place: string): { top: string; rel: string }[] {
   return out;
 }
 
+/** What is hidden in a repository: the paths from its own top folder, and the entries they come from. */
+export interface Hidden {
+  paths: string[];
+  entries: HiddenRule[];
+}
+
 /**
- * The paths hidden in the repository at root, from its own top folder: those of the entries about it,
- * and those an entry about a repository around it hides inside it.
+ * What is hidden in the repository at root: by the entries about it, and by those about a repository
+ * around it that hide something inside it.
  */
-export function hiddenIn(root: string, rules: HiddenRule[], revs: string[] = []): string[] {
-  const found = new Set(ownPaths(root, rules, revs));
+export function hiddenIn(root: string, rules: HiddenRule[], revs: string[] = []): Hidden {
+  const entries = new Set(entriesAbout(root, rules, revs));
+  const paths = new Set(pathsOf([...entries]));
   for (const { top, rel } of repositoriesAround(realpathSync(root))) {
-    for (const p of ownPaths(top, rules)) if (isUnder(p, [rel])) found.add(p.split("/").slice(rel.split("/").length).join("/"));
+    for (const entry of entriesAbout(top, rules)) {
+      for (const p of entry.paths.filter((p) => isUnder(p, [rel]) && norm(p) !== norm(rel))) {
+        paths.add(p.split("/").slice(rel.split("/").length).join("/"));
+        entries.add(entry);
+      }
+    }
   }
-  found.delete(""); // root itself is hidden: refused as a whole (refuseHiddenFiles)
-  return [...found].sort();
+  return { paths: [...paths].sort(), entries: [...entries] };
 }
 
 /** Where a file really is: the end of its path and every link followed on the way, each without links above it. */
@@ -255,8 +275,14 @@ function hasHiddenContent(file: string, from: string, rules: HiddenRule[]): bool
   const data = readFileSync(file);
   if (!data.length) return false;
   const among = (root: string, paths: string[]) => paths.length > 0 && contentsUnder(root, paths).has(blobId(data, usesSha256(root)));
+  const folders = rules.map((rule) => {
+    const { folder, problem } = folderOf(rule);
+    // As for a repository: what cannot be compared is not sent, unless the entry has first_commits to go by.
+    if (problem && !rule.first_commits.length) throw unusable(problem);
+    return { folder, paths: rule.paths };
+  });
   return (
-    rules.some((r) => r.folder && existsSync(r.folder) && topOf(r.folder) !== null && among(r.folder, r.paths)) ||
+    folders.some(({ folder, paths }) => folder !== null && among(folder, paths)) ||
     repositoriesAround(places(from).at(-1)!).some(({ top }) => among(top, ownPaths(top, rules)))
   );
 }
@@ -293,12 +319,16 @@ export function hiddenSince(snap: Snapshot, rules: HiddenRule[], dir: string): s
       ...(snap.source_path && snap.file ? [{ source: snap.source_path, copy: path.join(dir, snap.file) }] : []),
       ...(snap.related ?? []).map((r) => ({ source: r.source_path, copy: path.join(dir, r.markdown_file.replace(/\.md$/, `.original${path.extname(r.source_path).toLowerCase()}`)) })),
     ];
-    const had = snap.git?.hidden?.paths ?? [];
+    const had = snap.git?.hidden;
+    const inGit = snap.git && hiddenIn(snap.git.repo_root, rules, commitsOf(snap.git));
     const more =
       files.some((f) => isHiddenFile(f, rules)) ||
       copies.some((c) => hasHiddenContent(c.copy, c.source, rules)) ||
-      (snap.git && (isHiddenFile(snap.git.repo_root, rules) || hiddenIn(snap.git.repo_root, rules, commitsOf(snap.git)).some((p) => !isUnder(p, had))));
-    return more ? `hidden_paths in the config now covers more of this work than when it was copied. ${again}` : null;
+      (snap.git && isHiddenFile(snap.git.repo_root, rules)) ||
+      // A new or changed entry may hide more contents under the same paths.
+      inGit?.paths.some((p) => !isUnder(p, had?.paths ?? [])) ||
+      inGit?.entries.some((r) => !had?.entries.includes(rulesHash([r])!));
+    return more ? `hidden_paths in the config now covers more of this work than when it was copied, or may do so. ${again}` : null;
   } catch (err) {
     return `hidden_paths in the config changed since this work was copied, and it could not be checked again (${(err as Error).message.replace(/ Nothing was sent\.$/, "")}). ${again}`;
   }
@@ -307,8 +337,8 @@ export function hiddenSince(snap: Snapshot, rules: HiddenRule[], dir: string): s
 /** How many changed files of a reviewed change the rules hide now, counted as a snapshot would; null when they hide the whole repository. */
 export function changedHidden(g: { repo_root: string; base_sha: string; head_sha: string }, rules: HiddenRule[]): number | null {
   if (isHiddenFile(g.repo_root, rules)) return null;
-  const paths = hiddenIn(g.repo_root, rules, commitsOf(g));
-  return paths.length ? toLeaveOut(g.repo_root, paths, [g.base_sha, g.head_sha], g.base_sha === EMPTY_TREE ? null : g.base_sha, g.head_sha, []).record.changed : 0;
+  const hidden = hiddenIn(g.repo_root, rules, commitsOf(g));
+  return hidden.paths.length ? toLeaveOut(g.repo_root, hidden, [g.base_sha, g.head_sha], g.base_sha === EMPTY_TREE ? null : g.base_sha, g.head_sha, []).record.changed : 0;
 }
 
 /** What a snapshot left out because of hidden_paths. Counts only: names could tell what the files are. */
@@ -321,6 +351,8 @@ export interface HiddenRecord {
   files: number;
   /** Paths that matched no file (a spelling mistake, perhaps). */
   unmatched: string[];
+  /** The entries that applied, each as a hash: another folder in one means more contents to compare with. */
+  entries: string[];
 }
 
 // Names below are kept as Latin-1 strings, one character per byte, so that every name git can hold
@@ -349,7 +381,7 @@ function entriesOf(root: string, tree: string | null, env?: NodeJS.ProcessEnv): 
  * file with exactly the content one has or had (git may show a move as a deletion and an addition),
  * and the other side of every rename of those.
  */
-function toLeaveOut(root: string, paths: string[], range: string[], before: string | null, after: string | null, untracked: string[], env?: NodeJS.ProcessEnv): { drop: Set<string>; record: HiddenRecord; isHidden: (data: Buffer) => boolean } {
+function toLeaveOut(root: string, { paths, entries }: Hidden, range: string[], before: string | null, after: string | null, untracked: string[], env?: NodeJS.ProcessEnv): { drop: Set<string>; record: HiddenRecord; isHidden: (data: Buffer) => boolean } {
   const sha256 = usesSha256(root);
   // Every content each name has before or after the change, and the pairs of names of each change.
   const contents: { path: string; id: string }[] = [];
@@ -374,6 +406,12 @@ function toLeaveOut(root: string, paths: string[], range: string[], before: stri
   const drop = new Set<string>();
   // Also what hidden files held in earlier commits: one moved out before this change is still the same file.
   const ids = contentsUnder(root, paths, [before, after].filter((c): c is string => c !== null));
+  // And in the entries' own folders: another clone may hold hidden files that were never committed.
+  const top = realpathSync(root);
+  for (const entry of entries) {
+    const { folder } = folderOf(entry);
+    if (folder && folder !== top) for (const id of contentsUnder(folder, entry.paths, [], sha256)) ids.add(id);
+  }
   const matched = new Set<string>();
   for (const c of contents) {
     const hit = paths.filter((p) => isUnder(asText(c.path), [p]));
@@ -386,7 +424,8 @@ function toLeaveOut(root: string, paths: string[], range: string[], before: stri
   for (const id of EMPTY_FILES) ids.delete(id);
   // .gitmodules names every submodule and where it comes from: it goes when it names a hidden path.
   const modules = contents.filter((c) => c.path === ".gitmodules" && c.id);
-  const texts = modules.map((c) => (c.id === onDisk(root, c.path, sha256) ? readFileSync(path.join(root, c.path)) : gitBuf(root, ["cat-file", "blob", c.id])).toString().replace(/\\(.)/g, "$1"));
+  const now = modules.length ? contentOnDisk(root, ".gitmodules") : null;
+  const texts = modules.map((c) => (now && c.id === blobId(now, sha256) ? now : gitBuf(root, ["cat-file", "blob", c.id])).toString().replace(/\\(.)/g, "$1"));
   if (texts.some((t) => paths.some((p) => norm(t).includes(norm(p))))) drop.add(".gitmodules");
   for (const c of contents) if (ids.has(c.id)) drop.add(c.path);
   let changed = 0;
@@ -396,12 +435,13 @@ function toLeaveOut(root: string, paths: string[], range: string[], before: stri
     drop.add(from);
     drop.add(to);
   }
-  return { drop, record: { paths, changed, files: drop.size, unmatched: paths.filter((p) => !matched.has(p)) }, isHidden: (data) => ids.has(blobId(data, sha256)) };
+  return { drop, record: { paths, changed, files: drop.size, unmatched: paths.filter((p) => !matched.has(p)), entries: entries.map((r) => rulesHash([r])!) }, isHidden: (data) => ids.has(blobId(data, sha256)) };
 }
 
 /** The same for the working tree as it is now, with names (for the owner only). */
-export function hiddenNow(root: string, paths: string[], untracked: string[]): { files: string[]; others: string[]; record: HiddenRecord } {
-  const { drop, record } = toLeaveOut(root, paths, ["HEAD"], "HEAD", null, untracked);
+export function hiddenNow(root: string, hidden: Hidden, untracked: string[]): { files: string[]; others: string[]; record: HiddenRecord } {
+  const { drop, record } = toLeaveOut(root, hidden, ["HEAD"], "HEAD", null, untracked);
+  const { paths } = hidden;
   const names = [...drop].map(asText).sort();
   return { files: names.filter((n) => isUnder(n, paths)), others: names.filter((n) => !isUnder(n, paths)), record };
 }
@@ -423,7 +463,8 @@ export interface Filtered {
  * that git itself never sees those files when it makes the patch and the reviewers' copy.
  * range holds the two trees of the change, or one to compare with the working tree.
  */
-export function filterProject(root: string, paths: string[], range: string[], emptyTree: string, untracked: string[], dir: string): Filtered {
+export function filterProject(root: string, hidden: Hidden, range: string[], emptyTree: string, untracked: string[], dir: string): Filtered {
+  const { paths } = hidden;
   const [before, after = null] = range;
   const temp = path.join(dir, ".filtered");
   const release = () => rmSync(temp, { recursive: true, force: true });
@@ -443,7 +484,7 @@ export function filterProject(root: string, paths: string[], range: string[], em
         utimesSync(env.GIT_INDEX_FILE, Math.floor(mtimeMs / 1000), Math.floor(mtimeMs / 1000));
       }
     }
-    const { drop, record, isHidden } = toLeaveOut(root, paths, range, before === emptyTree ? null : before, after, untracked, after === null ? env : undefined);
+    const { drop, record, isHidden } = toLeaveOut(root, hidden, range, before === emptyTree ? null : before, after, untracked, after === null ? env : undefined);
     // Mode 0 takes a name out of the index, whatever is on disk.
     const removal = Buffer.from([...drop].map((name) => `0 ${"0".repeat(emptyTree.length)}\t${name}\0`).join(""), "latin1");
     const remove = (env: NodeJS.ProcessEnv) => {

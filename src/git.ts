@@ -449,8 +449,8 @@ export function snapshotGit(spec: GitSpec, reviewDir: string, round: number, hid
   let without: Filtered | null = null;
   if (hidden.length) {
     refuseHiddenFiles([root], hidden);
-    const paths = hiddenIn(root, hidden, range.filter((r) => r !== EMPTY_TREE));
-    if (paths.length) without = filterProject(root, paths, range, EMPTY_TREE, untracked, rdir);
+    const found = hiddenIn(root, hidden, range.filter((r) => r !== EMPTY_TREE));
+    if (found.paths.length) without = filterProject(root, found, range, EMPTY_TREE, untracked, rdir);
   }
   try {
     const env = without?.env;
@@ -544,10 +544,11 @@ export function hiddenReport(repo: string, hidden: HiddenRule[]): string {
   const root = git(repo, ["rev-parse", "--show-toplevel"]).trim();
   refuseInfoAttributes(root);
   if (isHiddenFile(root, hidden)) return `${root} lies under a hidden path of another repository: none of it can be reviewed.`;
-  const paths = hiddenIn(root, hidden);
+  const found = hiddenIn(root, hidden);
+  const { paths } = found;
   if (!paths.length) return `No entry of hidden_paths is about ${root}: reviewers get every file git tracks, and new files it does not ignore.`;
   const untracked = splitNul(gitBuf(root, ["ls-files", "--others", "--exclude-standard", "-z"])).filter(Boolean);
-  const { files, others, record } = hiddenNow(root, paths, untracked);
+  const { files, others, record } = hiddenNow(root, found, untracked);
   return [
     `Kept from every reviewer in ${root}:`,
     ...paths.map((p) => `  ${p}: ${record.unmatched.includes(p) ? "MATCHES NO FILE (check the spelling)" : `${files.filter((f) => isUnder(f, [p])).length} file(s)`}`),
