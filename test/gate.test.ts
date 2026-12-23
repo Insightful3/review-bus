@@ -9,8 +9,8 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { approvedClean, closedAt, decide, globMatch, history, openBlockers, openHighAdvisories, prReviews, readOutcomes, repoIdentity, stateAt, type GateFacts } from "../src/gate.js";
-import { countLines, pullRequestRange } from "../src/git.js";
+import { approvedClean, closedAt, decide, globMatch, history, openBlockers, openHighAdvisories, prReviews, readOutcomes, stateAt, type GateFacts } from "../src/gate.js";
+import { countLines, pullRequestRange, repoIdentity } from "../src/git.js";
 import { gateReadable } from "../src/engine.js";
 import type { Review } from "../src/types.js";
 

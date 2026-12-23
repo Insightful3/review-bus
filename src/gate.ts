@@ -6,8 +6,9 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import type { Config } from "./config.js";
-import { containsCommit, FULL_COMMIT, plainRemote, pullRequestRange } from "./git.js";
+import type { Config, HiddenRule } from "./config.js";
+import { containsCommit, FULL_COMMIT, plainRemote, pullRequestRange, repoIdentity } from "./git.js";
+import { changedHidden, rulesHash } from "./hidden.js";
 import { clean, LOCKFILE } from "./lockfiles.js";
 import type { Review } from "./types.js";
 
@@ -128,31 +129,6 @@ export function globMatch(pattern: string, file: string): boolean {
 }
 
 const CLOSED = new Set(["approved", "escalated", "awaiting_signoff"]);
-/**
- * One identity for the forms of one repository's address: https://host/team/repo(.git),
- * ssh://git@host:22/team/repo and git@host:team/repo all become host/team/repo. The host is lower
- * case; the path keeps its case.
- */
-export function repoIdentity(url: string | null | undefined): string {
-  const plain = url ? plainRemote(url) : null;
-  if (!plain) return "";
-  const bare = plain.replace(/^[a-z0-9][a-z0-9+.-]*::/i, "");
-  // A transport's own default port says nothing; any other port is another service.
-  const DEFAULT_PORT: Record<string, string> = { https: "443", http: "80", ssh: "22", git: "9418", "git+ssh": "22", "ssh+git": "22" };
-  const asUrl = bare.match(/^([a-z][a-z0-9+.-]*):\/\/([^/:]+)(?::(\d+))?\/(.*)$/i);
-  const scp = asUrl ? null : bare.match(/^([^/:]+):(?!\/\/)(.*)$/);
-  let host = "";
-  let p = bare;
-  if (asUrl) {
-    const port = asUrl[3] && asUrl[3] !== DEFAULT_PORT[asUrl[1].toLowerCase()] ? `:${asUrl[3]}` : "";
-    host = `${asUrl[2].toLowerCase()}${port}`;
-    p = asUrl[4];
-  } else if (scp) {
-    host = scp[1].toLowerCase();
-    p = scp[2];
-  }
-  return `${host}/${p.replace(/^\/+/, "").replace(/\/+$/, "").replace(/\.git$/, "")}`;
-}
 const normalRemote = repoIdentity;
 
 /** The policy as a hash: answers are compared only with answers under the same policy. */
@@ -274,7 +250,7 @@ export function approvedClean(r: Review): boolean {
  * The facts for one gate call: the review must have reviewed exactly the pull request CI names,
  * and everything else about it and its history is read here, once.
  */
-export function gateFacts(req: GateRequest, review: Review, all: Review[], reviewDir: (id: string) => string, unreadable: string[] = []): GateFacts {
+export function gateFacts(req: GateRequest, review: Review, all: Review[], reviewDir: (id: string) => string, unreadable: string[] = [], hidden: HiddenRule[] = []): GateFacts {
   const stops: string[] = [];
   const lockPackages: Record<string, string[]> = {};
   const round = review.rounds.at(-1);
@@ -313,7 +289,7 @@ export function gateFacts(req: GateRequest, review: Review, all: Review[], revie
       if (g.head_sha !== pr.head_sha) stops.push(`the review is of head ${g.head_sha.slice(0, 12)}, the pull request's head is ${pr.head_sha.slice(0, 12)}`);
       else if (g.base_sha !== pr.base_sha) stops.push(`the review compared with ${g.base_sha.slice(0, 12)}, the pull request starts at ${pr.base_sha.slice(0, 12)}`);
       else if (mode === "commit" && pr.commits.length !== 1) stops.push(`the review was of one commit, the pull request has ${pr.commits.length}`);
-      else if (reviewed !== pr.patch_sha256) stops.push("the reviewed patch is not the pull request's patch");
+      else if (reviewed !== pr.patch_sha256 && !g.hidden?.changed) stops.push("the reviewed patch is not the pull request's patch");
     } catch (err) {
       stops.push(`the pull request could not be checked: ${(err as Error).message}`);
     }
@@ -371,6 +347,18 @@ export function gateFacts(req: GateRequest, review: Review, all: Review[], revie
   }
   facts.files = g.files.length;
   facts.lines = g.insertions + g.deletions;
+  // No setting lifts this: otherwise a change could hide there.
+  if (g.hidden && g.hidden.changed !== 0) stops.push(`${g.hidden.changed} changed file(s) are kept from reviewers by hidden_paths, so nobody reviewed them`);
+  // Hidden since the review: reviewers saw them, but such a change is still the owner's to look at.
+  if (hidden.length && rulesHash(hidden) !== round.snapshot.hidden_rules) {
+    try {
+      const now = changedHidden(g, hidden);
+      const more = now === null ? "all" : now - (g.hidden?.changed ?? 0);
+      if (more === "all" || more > 0) stops.push(`${more} changed file(s) are kept from reviewers by hidden_paths added since the review`);
+    } catch (err) {
+      stops.push(`hidden_paths changed since the review and could not be checked: ${(err as Error).message}`);
+    }
+  }
   for (const c of g.coverage.cut) stops.push(`the diff of ${c} was cut by the prompt's size limit`);
   for (const l of g.coverage.left_out) if (l.reason === "binary") stops.push(`${l.path} is binary; its content was not shown`);
   const records = new Map(g.locks.map((l) => [l.path, l]));

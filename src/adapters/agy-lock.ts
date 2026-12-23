@@ -183,7 +183,7 @@ export function copySignIn(
   const source = path.join(os.homedir(), AGY_SIGN_IN);
   if (!existsSync(source)) {
     throw new Error(
-      `agy's sign-in was not found (~/${AGY_SIGN_IN}). A locked reviewer cannot use the desktop keyring, only the file agy keeps where it has no keyring: run "agy login" over SSH, or as a user without a desktop session.`,
+      `agy's sign-in was not found (~/${AGY_SIGN_IN}). A locked reviewer cannot use the desktop keyring, only the file agy keeps where it has no keyring: sign in once without the desktop session, for example over SSH, with: env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR -u DISPLAY agy login`,
     );
   }
   // Where the copy is shown, and the empty file without which agy does not look for it.

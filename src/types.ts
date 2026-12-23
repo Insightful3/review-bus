@@ -95,6 +95,10 @@ export interface Snapshot {
   converter?: string;
   // Git
   git?: GitInfo;
+  /** The config's hidden_paths this snapshot was taken under, as a hash; absent without any. */
+  hidden_rules?: string;
+  /** The rubric's file: reviewers read it too, so a path hidden later may cover it. */
+  rubric_file?: string;
   // Pages
   pages?: PageInfo[];
   // Related documents (for comparison)

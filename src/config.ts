@@ -29,6 +29,25 @@ const AdapterConfigIn = z.object({
 });
 export type AdapterConfig = Omit<z.infer<typeof AdapterConfigIn>, "vendor" | "timeout_seconds"> & { vendor: Vendor; timeout_seconds: number };
 
+/** A hidden path: a folder or file from the repository's top folder, never a pattern (a pattern that matches nothing hides nothing). */
+const HiddenPath = z
+  .string()
+  .transform((p) => p.replace(/^(\.\/)+/, "").replace(/\/+$/, ""))
+  .refine((p) => p !== "" && !p.startsWith("/") && !/[*?\\\p{Cc}]/u.test(p) && p.split("/").every((x) => x !== "" && x !== "." && x !== ".."), {
+    message: "must be a folder or file inside the repository, from its top folder, without wildcards (for example docs/internal)",
+  });
+const HiddenRuleIn = z
+  .strictObject({
+    // The repository, by any of these: a clone of it on this machine, its remote, its first commits.
+    folder: z.string().min(1).nullable().default(null),
+    remote: z.string().min(1).nullable().default(null),
+    first_commits: z.array(z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/, "must be full commit ids")).default([]),
+    paths: z.array(HiddenPath).min(1),
+  })
+  // A remote can be changed by anyone who can write to the clone.
+  .refine((r) => r.folder !== null || r.first_commits.length > 0, { message: "needs folder (a clone of the repository) or first_commits; a remote alone is not enough" });
+export type HiddenRule = z.infer<typeof HiddenRuleIn>;
+
 // MCP clientInfo.name -> vendor. Names checked against Claude Code 2.1.316 and Codex 0.172.0. A
 // key ending in * matches names starting with the rest: the Claude desktop app (chat and Cowork)
 // connects as "local-agent-mode-<server name>".
@@ -63,6 +82,8 @@ const Config = z.object({
   author_vendors: z.record(z.string(), Vendor).default({}),
   // Rubric name -> reviewers approved for it (SPEC 9). Required for rubrics marked confidential.
   allowed_reviewers: z.record(z.string(), z.array(z.string())).default({}),
+  // Folders and files no reviewer ever gets, per repository. Only read from this file.
+  hidden_paths: z.array(HiddenRuleIn).default([]),
   // Headless browser for page screenshots. channel "chrome" uses the installed Google Chrome.
   browser: z
     .object({
@@ -226,6 +247,7 @@ export function loadConfig(file: string | null = findConfigFile()): Config {
     // The repo's own generic rubrics always come first; configured paths override by name.
     rubric_paths: [path.join(PACKAGE_ROOT, "rubrics"), ...parsed.rubric_paths.map(resolve)],
     rubric_packs,
+    hidden_paths: parsed.hidden_paths.map((r) => ({ ...r, folder: r.folder && resolve(r.folder) })),
     storage: { documents: resolve(parsed.storage.documents) },
     http: { ...parsed.http, token_file: resolve(parsed.http.token_file) },
     config_dir,

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Keep files from reviewers.** A git review gives reviewers a copy of the whole project. `hidden_paths` in the config lists folders and files, per repository, that no reviewer ever gets: not in the project copy, the patch, the prompt, lock file summaries or submodules, also after a move, in another clone or with a changed remote. Hidden documents, related documents and rubrics are refused, also through links. Reviewers are told how many changed files are missing, the result names the paths, and the merge gate always sends such a change to a person. Where it is unclear whether an entry applies, nothing is sent.
+- `rb hidden <folder>` shows what is kept from reviewers in a repository, and paths that match no file.
+- Fixed: a round finished before 0.7.1, in which a reviewer asked for changes without naming any, could still be closed as approved by answering the other findings.
+- The error for a missing Antigravity sign-in on Linux gives the command that works, and a Codex reviewer that fails on Linux with the reviews stored under a temp folder says what to change.
+
 ## 0.7.1 (2026-12-23)
 
 - **Fixed: a review could end as approved although a reviewer asked for changes.** That happened when the reviewer named no finding, because the state follows from the findings (seen once: a valid answer whose summary was random words). Such a reviewer is now asked once more in the same round, within its `timeout_seconds`. If that gives no usable answer either, it counts as failed with the reason, and the review is not approved. The other reviewers' answers stay.

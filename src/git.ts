@@ -6,8 +6,9 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { expandHome } from "./config.js";
+import { expandHome, type HiddenRule } from "./config.js";
 import { envWithoutGit } from "./env.js";
+import { filterProject, hiddenIn, hiddenNow, isHiddenFile, isUnder, refuseHiddenFiles, type Copied, type Filtered, type HiddenRecord } from "./hidden.js";
 import { LOCKFILE, lockFormat, MAX_LOCK_BYTES, type LockChange, type LockContent, type LockRecord } from "./lockfiles.js";
 
 export const GitSpec = z.object({
@@ -67,13 +68,15 @@ export interface GitInfo {
   only_left_out?: string[];
   /** What the prompt showed of each file (v0.6 step 0); absent in reviews made before it. */
   coverage?: Coverage;
+  /** Set when hidden_paths in the config applies to this repository: what was left out for every reviewer. */
+  hidden?: HiddenRecord;
   /** Each changed lock file: summary status, completeness and marks, computed before any display limit (v0.6 step 0). */
   locks?: LockRecord[];
 }
 
 
 const EMPTY_TREE_ID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-const EMPTY_TREE = EMPTY_TREE_ID;
+export const EMPTY_TREE = EMPTY_TREE_ID;
 
 /**
  * Every git call runs hardened against the reviewed repo's own configuration, which can name
@@ -123,12 +126,12 @@ function refuseInfoAttributes(root: string): void {
 // GIT_NO_REPLACE_OBJECTS: a clone's replacement objects (git replace) would let a commit id stand
 // for another tree; every snapshot and gate reads the real objects.
 const NO_FETCH_ENV = { GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1" };
-const runGit = (cwd: string, args: string[], extra: { maxBuffer?: number; env?: NodeJS.ProcessEnv } = {}) =>
-  spawnSync("git", hardened(cwd, args), { maxBuffer: extra.maxBuffer, env: { ...envWithoutGit(), ...NO_FETCH_ENV, ...extra.env } });
+export const runGit = (cwd: string, args: string[], extra: { maxBuffer?: number; env?: NodeJS.ProcessEnv; input?: Buffer } = {}) =>
+  spawnSync("git", hardened(cwd, args), { maxBuffer: extra.maxBuffer, input: extra.input, env: { ...envWithoutGit(), ...NO_FETCH_ENV, ...extra.env } });
 
 /** Runs git and returns raw bytes: patches must not be decoded (a non-UTF-8 file would change). */
-function gitBuf(cwd: string, args: string[], opts: { okCodes?: number[]; env?: NodeJS.ProcessEnv } = {}): Buffer {
-  const r = runGit(cwd, args, { maxBuffer: 512 * 1024 * 1024, env: opts.env });
+export function gitBuf(cwd: string, args: string[], opts: { okCodes?: number[]; env?: NodeJS.ProcessEnv; input?: Buffer } = {}): Buffer {
+  const r = runGit(cwd, args, { maxBuffer: 512 * 1024 * 1024, env: opts.env, input: opts.input });
   if (r.error) throw new Error(`git not available: ${r.error.message}`);
   if (!(opts.okCodes ?? [0]).includes(r.status ?? -1)) {
     throw new Error(`git ${args[0]} failed: ${r.stderr.toString().trim().split("\n").slice(-3).join(" | ")}`);
@@ -136,7 +139,7 @@ function gitBuf(cwd: string, args: string[], opts: { okCodes?: number[]; env?: N
   return r.stdout;
 }
 
-function git(cwd: string, args: string[], opts: { okCodes?: number[] } = {}): string {
+function git(cwd: string, args: string[], opts: { okCodes?: number[]; env?: NodeJS.ProcessEnv } = {}): string {
   return gitBuf(cwd, args, opts).toString();
 }
 
@@ -202,7 +205,7 @@ export function splitNul(out: Buffer): string[] & { bad: Set<string> } {
   return Object.assign(parts, { bad });
 }
 
-const RAW = ["diff", "--raw", "-z", "-M", "--abbrev=64", "--no-color", "--no-ext-diff", "--no-relative", "--ignore-submodules=none"];
+export const RAW = ["diff", "--raw", "-z", "-M", "--abbrev=64", "--no-color", "--no-ext-diff", "--no-relative", "--ignore-submodules=none"];
 
 /** A remote address with no user, password, query or fragment, in URL form or in scp form (user@host:path). */
 export function plainRemote(url: string): string | null {
@@ -220,6 +223,31 @@ export function plainRemote(url: string): string | null {
   return plain || null;
 }
 
+/**
+ * One identity for the forms of one repository's address: https://host/team/repo(.git),
+ * ssh://git@host:22/team/repo and git@host:team/repo all become host/team/repo. The host is lower
+ * case; the path keeps its case.
+ */
+export function repoIdentity(url: string | null | undefined): string {
+  const plain = url ? plainRemote(url) : null;
+  if (!plain) return "";
+  const bare = plain.replace(/^[a-z0-9][a-z0-9+.-]*::/i, "");
+  // A transport's own default port says nothing; any other port is another service.
+  const DEFAULT_PORT: Record<string, string> = { https: "443", http: "80", ssh: "22", git: "9418", "git+ssh": "22", "ssh+git": "22" };
+  const asUrl = bare.match(/^([a-z][a-z0-9+.-]*):\/\/([^/:]+)(?::(\d+))?\/(.*)$/i);
+  const scp = asUrl ? null : bare.match(/^([^/:]+):(?!\/\/)(.*)$/);
+  let host = "";
+  let p = bare;
+  if (asUrl) {
+    const port = asUrl[3] && asUrl[3] !== DEFAULT_PORT[asUrl[1].toLowerCase()] ? `:${asUrl[3]}` : "";
+    host = `${asUrl[2].toLowerCase()}${port}`;
+    p = asUrl[4];
+  } else if (scp) {
+    host = scp[1].toLowerCase();
+    p = scp[2];
+  }
+  return `${host}/${p.replace(/^\/+/, "").replace(/\/+$/, "").replace(/\.git$/, "")}`;
+}
 /** The remote's address without a user or password (https://user:token@host/x becomes https://host/x). */
 function remoteUrl(root: string): string | null {
   const names = runGit(root, ["remote"]).stdout.toString().split("\n").filter(Boolean);
@@ -338,14 +366,17 @@ export function containsCommit(repo: string, head: string, ancestor: string): bo
   return r.status === 0;
 }
 
-/** snapshotGit in a worker thread (git-worker.ts), so the event loop keeps serving meanwhile. */
-export function snapshotGitAsync(spec: GitSpec, reviewDir: string, round: number): Promise<{ info: GitInfo; sha256: string }> {
+type WorkerReply = { ok: true; result: unknown } | { ok: false; noChanges: boolean; message: string };
+export type WorkerTask = { task: "snapshot"; spec: GitSpec; reviewDir: string; round: number; hidden: HiddenRule[] } | { task: "refuse-hidden"; files: string[]; hidden: HiddenRule[]; copies: Copied[] };
+
+/** Runs git work in a worker thread (git-worker.ts), so the event loop keeps serving meanwhile. */
+function inWorker<T>(workerData: WorkerTask): Promise<T> {
   return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL("./git-worker.js", import.meta.url), { workerData: { spec, reviewDir, round } });
+    const worker = new Worker(new URL("./git-worker.js", import.meta.url), { workerData });
     let settled = false;
-    worker.once("message", (m: { ok: boolean; result?: { info: GitInfo; sha256: string }; noChanges?: boolean; message?: string }) => {
+    worker.once("message", (m: WorkerReply) => {
       settled = true;
-      if (m.ok) resolve(m.result!);
+      if (m.ok) resolve(m.result as T);
       else reject(m.noChanges ? new NoChangesError(m.message) : new Error(m.message));
     });
     worker.once("error", (err) => {
@@ -358,7 +389,15 @@ export function snapshotGitAsync(spec: GitSpec, reviewDir: string, round: number
   });
 }
 
-export function snapshotGit(spec: GitSpec, reviewDir: string, round: number): { info: GitInfo; patch: string; sha256: string; locks: LockChange[] } {
+export const snapshotGitAsync = (spec: GitSpec, reviewDir: string, round: number, hidden: HiddenRule[] = []) =>
+  inWorker<{ info: GitInfo; sha256: string }>({ task: "snapshot", spec, reviewDir, round, hidden });
+
+/** Throws when a file that would go to reviewers is a hidden one (refuseHiddenFiles). */
+export async function refuseHiddenAsync(files: string[], hidden: HiddenRule[], copies: Copied[] = []): Promise<void> {
+  if (hidden.length && (files.length || copies.length)) await inWorker<null>({ task: "refuse-hidden", files, hidden, copies });
+}
+
+export function snapshotGit(spec: GitSpec, reviewDir: string, round: number, hidden: HiddenRule[] = []): { info: GitInfo; patch: string; sha256: string; locks: LockChange[] } {
   const repo = path.resolve(expandHome(spec.repo));
   const root = git(repo, ["rev-parse", "--show-toplevel"]).trim();
   refuseInfoAttributes(root);
@@ -368,35 +407,24 @@ export function snapshotGit(spec: GitSpec, reviewDir: string, round: number): { 
   const notes: string[] = [];
   let baseRef: string | null = null;
   let baseSha: string;
-  let patch: Buffer;
-  let files: ChangedFile[];
+  let range: string[]; // the trees to compare; one: with the working tree
   let untracked: string[] = [];
-  let afterRef: string | null = headSha; // the tree after the change; null: the index (uncommitted)
   let reviewed = headSha; // head_sha: the commit whose change is reviewed
 
   if (spec.mode === "uncommitted") {
-    afterRef = null;
     baseSha = headSha;
     baseRef = "HEAD";
-    patch = gitBuf(root, [...PATCH, "HEAD"]);
-    files = parseRaw(gitBuf(root, [...RAW, "HEAD"]));
-    // Untracked files, as "new file" patches, without touching the index.
+    range = [headSha];
     const names = splitNul(gitBuf(root, ["ls-files", "--others", "--exclude-standard", "-z"]));
     // Such a file cannot be passed to git by name without changing it: refuse rather than miss it.
     if (names.bad.size) throw new Error(`A new file's name is not valid UTF-8 (${[...names.bad][0]}); rename it or add it to .gitignore before a review.`);
     untracked = names.filter(Boolean);
-    for (const f of untracked) {
-      patch = Buffer.concat([patch, gitBuf(root, [...PATCH, "--no-index", "--", "/dev/null", f], { okCodes: [0, 1] })]);
-      // A submodule cannot be untracked; a symbolic link or plain file is a new file.
-      files.push({ path: f, status: "A" });
-    }
   } else if (spec.mode === "base") {
     baseRef = spec.base ?? defaultBase(root);
     const baseTip = tryRev(root, baseRef);
     if (!baseTip) throw new Error(`Base "${baseRef}" not found in ${root}.`);
     baseSha = git(root, ["merge-base", baseTip, headSha]).trim();
-    patch = gitBuf(root, [...PATCH, baseSha, headSha]);
-    files = parseRaw(gitBuf(root, [...RAW, baseSha, headSha]));
+    range = [baseSha, headSha];
     const commits = git(root, ["rev-list", "--count", `${baseSha}..${headSha}`]).trim();
     notes.push(`${commits} commit(s) on ${branch ?? "HEAD"} since ${baseRef}.`);
     if (git(root, ["status", "--porcelain"]).trim()) notes.push("The working tree has uncommitted changes; they are not part of this review (mode base reviews commits).");
@@ -404,71 +432,125 @@ export function snapshotGit(spec: GitSpec, reviewDir: string, round: number): { 
     // The whole project at HEAD, as if every file were new (committed files only).
     baseSha = EMPTY_TREE;
     baseRef = null;
-    patch = gitBuf(root, [...PATCH, EMPTY_TREE, headSha]);
-    files = parseRaw(gitBuf(root, [...RAW, EMPTY_TREE, headSha]));
+    range = [EMPTY_TREE, headSha];
     if (git(root, ["status", "--porcelain"]).trim()) notes.push("The working tree has uncommitted changes; they are not part of this review (mode all reviews HEAD).");
   } else {
     const commitSha = tryRev(root, spec.commit ?? "HEAD");
     if (!commitSha) throw new Error(`Commit "${spec.commit}" not found in ${root}.`);
     baseSha = tryRev(root, `${commitSha}^`) ?? EMPTY_TREE;
     baseRef = `${commitSha.slice(0, 12)}^`;
-    patch = gitBuf(root, [...PATCH, baseSha, commitSha]);
-    files = parseRaw(gitBuf(root, [...RAW, baseSha, commitSha]));
-    afterRef = commitSha;
+    range = [baseSha, commitSha];
     reviewed = commitSha; // the commit given, not whatever is checked out
   }
-  // Every submodule pointer after the change, unchanged ones included (a .gitmodules edit still
-  // needs them): from the index for uncommitted work, else from the reviewed commit's tree.
-  const gitlinks = (afterRef ? git(root, ["ls-tree", "-r", "-z", afterRef]) : git(root, ["ls-files", "-s", "-z"]))
-    .split("\0")
-    .filter((e) => e.startsWith("160000 "))
-    .map((e) => {
-      const [meta, p] = [e.slice(0, e.indexOf("\t")), e.slice(e.indexOf("\t") + 1)];
-      const sha = meta.split(" ").find((x) => /^[0-9a-f]{40,64}$/.test(x))!;
-      return { path: p, sha };
-    });
-  if (!patch.toString("latin1").trim()) throw new NoChangesError(`No changes to review in ${root} (mode ${spec.mode}${baseRef ? ` vs ${baseRef}` : ""}).`);
-
   const rdir = path.join(reviewDir, `r${round}`);
   mkdirSync(rdir, { recursive: true });
-  const patchFile = `r${round}/change.patch`;
-  writeFileSync(path.join(reviewDir, patchFile), patch);
-
-  // Reviewers' copy: every tracked file of the base, then the patch applied. Built with a temporary
-  // index outside the repo (read-tree + checkout-index), not git archive, which drops files marked
-  // export-ignore and rewrites export-subst. Nothing is written to the author's repo.
-  const treeDir = `r${round}/tree`;
-  const treeAbs = path.join(reviewDir, treeDir);
-  mkdirSync(treeAbs, { recursive: true });
-  if (baseSha !== EMPTY_TREE) {
-    const env = { GIT_INDEX_FILE: path.join(rdir, ".base-index") };
-    try {
-      gitBuf(root, ["read-tree", baseSha], { env });
-      gitBuf(root, ["checkout-index", "--all", "--force", `--prefix=${treeAbs}/`], { env });
-    } finally {
-      rmSync(env.GIT_INDEX_FILE, { force: true });
-    }
+  // Paths the owner hides from reviewers: from here on git works on a project without them, so they
+  // are in neither the patch, the copy, the file list, the lock files nor the submodules.
+  let without: Filtered | null = null;
+  if (hidden.length) {
+    refuseHiddenFiles([root], hidden);
+    const paths = hiddenIn(root, hidden, range.filter((r) => r !== EMPTY_TREE));
+    if (paths.length) without = filterProject(root, paths, range, EMPTY_TREE, untracked, rdir);
   }
-  // GIT_CEILING_DIRECTORIES stops git from treating a parent folder of the review dir as the repo.
-  const apply = spawnSync("git", ["apply", "--binary", "--whitespace=nowarn", path.join(reviewDir, patchFile)], {
-    cwd: treeAbs,
-    env: { ...envWithoutGit(), GIT_CEILING_DIRECTORIES: path.dirname(treeAbs) },
-  });
-  if (apply.status !== 0) throw new Error(`Could not apply the change to the base copy: ${apply.stderr.toString().trim()}`);
+  try {
+    const env = without?.env;
+    if (without) {
+      range = without.range;
+      untracked = untracked.filter((f) => !without!.drop(f));
+    }
+    let patch = gitBuf(root, [...PATCH, ...range], { env });
+    const files = parseRaw(gitBuf(root, [...RAW, ...range], { env }));
+    for (const f of untracked) {
+      // Untracked files, as "new file" patches, without touching the index.
+      patch = Buffer.concat([patch, gitBuf(root, [...PATCH, "--no-index", "--", "/dev/null", f], { okCodes: [0, 1] })]);
+      // A submodule cannot be untracked; a symbolic link or plain file is a new file.
+      files.push({ path: f, status: "A" });
+    }
+    // Every submodule pointer after the change, unchanged ones included (a .gitmodules edit still
+    // needs them): from the index for uncommitted work, else from the reviewed commit's tree.
+    const gitlinks = (range.length > 1 ? git(root, ["ls-tree", "-r", "-z", "--full-tree", range[1]], { env }) : git(root, ["ls-files", "-s", "-z"], { env }))
+      .split("\0")
+      .filter((e) => e.startsWith("160000 "))
+      .map((e) => {
+        const [meta, p] = [e.slice(0, e.indexOf("\t")), e.slice(e.indexOf("\t") + 1)];
+        const sha = meta.split(" ").find((x) => /^[0-9a-f]{40,64}$/.test(x))!;
+        return { path: p, sha };
+      });
+    if (!patch.toString("latin1").trim()) {
+      if (without?.record.changed) throw new Error(`Every changed file in ${root} is kept from reviewers by hidden_paths in the config, so there is nothing to review. Nothing was sent.`);
+      throw new NoChangesError(`No changes to review in ${root} (mode ${spec.mode}${baseRef ? ` vs ${baseRef}` : ""}).`);
+    }
+    if (without) notes.push(...hiddenNote(without.record));
 
-  // Mode all shows every file as new, so there is nothing to compare a lock file with.
-  const locks =
-    spec.mode === "all"
-      ? []
-      : lockChanges(root, baseSha, treeAbs, files, untracked);
+    const patchFile = `r${round}/change.patch`;
+    writeFileSync(path.join(reviewDir, patchFile), patch);
 
-  const sha256 = createHash("sha256").update(baseSha).update(patch).digest("hex");
-  // Decoded only for the prompt and counts; the stored patch and the tree keep the exact bytes.
-  const text = patch.toString("utf8");
-  return {
-    info: { repo_root: root, mode: spec.mode, base_ref: baseRef, base_sha: baseSha, head_sha: reviewed, remote_url: remoteUrl(root), branch, patch_file: patchFile, tree_dir: treeDir, files, ...countLines(text), notes, gitlinks },
-    patch: text,
-    sha256,
-    locks,
-  };
+    // Reviewers' copy: every tracked file of the base, then the patch applied. Built with a temporary
+    // index outside the repo (read-tree + checkout-index), not git archive, which drops files marked
+    // export-ignore and rewrites export-subst. Nothing is written to the author's repo.
+    const treeDir = `r${round}/tree`;
+    const treeAbs = path.join(reviewDir, treeDir);
+    mkdirSync(treeAbs, { recursive: true });
+    if (baseSha !== EMPTY_TREE) {
+      const baseEnv = { ...env, GIT_INDEX_FILE: path.join(rdir, ".base-index") };
+      try {
+        gitBuf(root, ["read-tree", range[0]], { env: baseEnv });
+        gitBuf(root, ["checkout-index", "--all", "--force", `--prefix=${treeAbs}/`], { env: baseEnv });
+      } finally {
+        rmSync(baseEnv.GIT_INDEX_FILE, { force: true });
+      }
+    }
+    // GIT_CEILING_DIRECTORIES stops git from treating a parent folder of the review dir as the repo.
+    const apply = spawnSync("git", ["apply", "--binary", "--whitespace=nowarn", path.join(reviewDir, patchFile)], {
+      cwd: treeAbs,
+      env: { ...envWithoutGit(), GIT_CEILING_DIRECTORIES: path.dirname(treeAbs) },
+    });
+    if (apply.status !== 0) throw new Error(`Could not apply the change to the base copy: ${apply.stderr.toString().trim()}`);
+
+    without?.check(treeAbs, files.flatMap((f) => [f.path, f.old_path ?? f.path]));
+
+    // Mode all shows every file as new, so there is nothing to compare a lock file with.
+    const locks =
+      spec.mode === "all"
+        ? []
+        : lockChanges(root, baseSha, treeAbs, files, untracked);
+
+    const sha256 = createHash("sha256").update(baseSha).update(patch).digest("hex");
+    // Decoded only for the prompt and counts; the stored patch and the tree keep the exact bytes.
+    const text = patch.toString("utf8");
+    return {
+      info: { repo_root: root, mode: spec.mode, base_ref: baseRef, base_sha: baseSha, head_sha: reviewed, remote_url: remoteUrl(root), branch, patch_file: patchFile, tree_dir: treeDir, files, ...countLines(text), notes, gitlinks, ...(without ? { hidden: without.record } : {}) },
+      patch: text,
+      sha256,
+      locks,
+    };
+  } finally {
+    without?.release();
+  }
+}
+
+/** What reviewers are told about files they do not get: how many changed, never which. */
+function hiddenNote(h: HiddenRecord): string[] {
+  if (!h.files) return [];
+  const missing = "A file that others refer to but that is not in tree/ may be one of them: that alone is not a finding.";
+  return h.changed
+    ? [`The project's owner keeps some files from reviewers. ${h.changed} changed file(s) are among them and are left out everywhere here, so this review does not cover them: say so in summary. ${missing}`]
+    : [`The project's owner keeps some files from reviewers; none of them changed. ${missing}`];
+}
+
+/** For rb hidden: which files of a repository no reviewer gets, by the committed files and the working tree as they are now. */
+export function hiddenReport(repo: string, hidden: HiddenRule[]): string {
+  if (!hidden.length) return "The config has no hidden_paths: reviewers get every file git tracks, and new files it does not ignore.";
+  const root = git(repo, ["rev-parse", "--show-toplevel"]).trim();
+  refuseInfoAttributes(root);
+  if (isHiddenFile(root, hidden)) return `${root} lies under a hidden path of another repository: none of it can be reviewed.`;
+  const paths = hiddenIn(root, hidden);
+  if (!paths.length) return `No entry of hidden_paths is about ${root}: reviewers get every file git tracks, and new files it does not ignore.`;
+  const untracked = splitNul(gitBuf(root, ["ls-files", "--others", "--exclude-standard", "-z"])).filter(Boolean);
+  const { files, others, record } = hiddenNow(root, paths, untracked);
+  return [
+    `Kept from every reviewer in ${root}:`,
+    ...paths.map((p) => `  ${p}: ${record.unmatched.includes(p) ? "MATCHES NO FILE (check the spelling)" : `${files.filter((f) => isUnder(f, [p])).length} file(s)`}`),
+    ...(others.length ? [`Also left out, because they have the content of a hidden file or were moved from or to one:`, ...others.map((f) => `  ${JSON.stringify(f)}`)] : []),
+  ].join("\n");
 }

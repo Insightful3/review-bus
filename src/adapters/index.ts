@@ -1,6 +1,7 @@
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cp, readFile, rm } from "node:fs/promises";
 import { spawn } from "node:child_process";
+import os from "node:os";
 import path from "node:path";
 import type { AdapterConfig } from "../config.js";
 import { ReviewerOutput, reviewerOutputJsonSchema } from "../spec/reviewer-output.js";
@@ -95,7 +96,7 @@ async function runCodex(cfg: AdapterConfig, job: ReviewJob): Promise<RawResult> 
   writeFileSync(schemaFile, JSON.stringify(job.schema ?? reviewerOutputJsonSchema(), null, 2));
   // A reviewer can run twice in a round: an answer left by the first run must not pass for the second's.
   rmSync(outFile, { force: true });
-  const isolation = codexIsolation(cfg.command);
+  const isolation = codexIsolation(cfg.command, job.outDir);
   const args = [
     "exec",
     ...isolation.args,
@@ -145,11 +146,17 @@ function codexReported(log: string): { reportedModel: string | null; reportedEff
   };
 }
 
+/** On Linux the read profile closes the temp folders, and seems to close a review store in one with them (seen with Codex 0.179.0). */
+export function tempStoreHint(folder: string, platform: NodeJS.Platform = process.platform): string {
+  const temp = ["/tmp", os.tmpdir()].find((t) => folder.startsWith(`${path.resolve(t)}/`));
+  return platform === "linux" && temp ? ` The reviews are stored under ${temp}, and reviewers may not read temp folders: if Codex says "Permission denied", set storage.documents to a folder outside it.` : "";
+}
+
 /**
  * Flags that keep a Codex reviewer read-only, read-restricted and isolated from the user's setup,
  * and a hint for its error message when the profile could not include Codex's own program (Linux).
  */
-function codexIsolation(configured: string): { command: string; env: NodeJS.ProcessEnv; args: string[]; hint: string } {
+function codexIsolation(configured: string, folder: string): { command: string; env: NodeJS.ProcessEnv; args: string[]; hint: string } {
   // The program that is checked is the program that runs: spawn would look a bare name up in the
   // reviewer's working folder for a relative PATH entry, and that folder holds the work under review.
   const command = locate(configured, process.env.PATH ?? "");
@@ -157,7 +164,7 @@ function codexIsolation(configured: string): { command: string; env: NodeJS.Proc
   const read = codexReadProfile(command);
   const hint = read.problem
     ? ` On Linux the sandbox starts Codex's own program again, and review-bus could not find it to allow reading it (${read.problem}). Run npm run check:isolation in the review-bus folder for details.`
-    : "";
+    : tempStoreHint(folder);
   const args = [
     // Read-only AND read-restricted: a permission profile instead of --sandbox read-only (the two do
     // not combine). Codex's shell may read the round folder (its --cd, the workspace root) and the
@@ -377,7 +384,7 @@ async function runCodexReview(cfg: AdapterConfig, job: ReviewJob): Promise<RawRe
   const outFile = path.join(job.outDir, `${job.reviewerName}.native.md`);
   rmSync(outFile, { force: true });
 
-  const isolation = codexIsolation(cfg.command);
+  const isolation = codexIsolation(cfg.command, job.outDir);
   const args = ["exec", "review", "--uncommitted", ...isolation.args, "--output-last-message", outFile, ...codexModelArgs(job), ...cfg.args];
   const r = await runProcess(isolation.command, args, { cwd: native, env: isolation.env, stdin: "", timeoutMs: Math.max(1000, deadline - Date.now()), signal: job.signal });
   writeFileSync(path.join(job.outDir, `${job.reviewerName}.log.txt`), `${r.stdout}\n--- stderr ---\n${r.stderr}`);

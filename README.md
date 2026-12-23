@@ -102,6 +102,7 @@ The config is the file named in `REVIEW_BUS_CONFIG`, else `~/.review-bus/config.
 | `adapters` | The reviewers you can use, each with `type` (`codex`, `claude`, `agy`, `codex-review`, `command` or `pull`), `command`, `vendor`, `model`, `effort` and `timeout_seconds`. Pull reviewers have no command; `claim_clients` limits which MCP clients may claim their work. `confine` (`agy` only, default `true`) locks Antigravity to its review folder |
 | `default_reviewers` | Used when the author names none. Reviewers from the author's own vendor are skipped |
 | `allowed_reviewers` | Per rubric, the reviewers you approve for that kind of content. Required for confidential rubrics such as `contract-b2b` |
+| `hidden_paths` | Folders and files that no reviewer ever gets, per repository; see Keep files from reviewers |
 | `rubric_paths` | Extra folders with rubric files. Later folders override earlier ones by rubric name. This repo's `rubrics/` always comes first |
 | `rubric_packs` | Folders of rubrics shared as one unit (for example one client's), named `pack/rubric` |
 | `http` | For `rb serve`: `host` (default `127.0.0.1`), `port` (7777), `token_file` (`~/.review-bus/http-token`), `allow_remote` (false), `allowed_hosts`, `public_origin` (behind a TLS proxy) |
@@ -115,6 +116,26 @@ The config is the file named in `REVIEW_BUS_CONFIG`, else `~/.review-bus/config.
 | `long_wait_clients` | MCP clients (names, or prefixes ending in `*`) that may wait as long as `max_wait_with_progress_seconds` without showing progress. Empty by default; add a client only once you know it does not time out a long tool call |
 | `policy` | `max_blocking` findings per round (5; a rubric can set its own), `max_rounds` (3) and `later_rounds` (`stricter`, the default, or `same`; see How findings block) |
 | `gate` | The merge gate: `mode` (default `shadow`), `threshold`, `weights`, `rubrics`, `min_reviewers`, `always_person`, `always_person_packages`, `path_rules` and `criteria`; see Merge gate |
+
+### Keep files from reviewers
+
+For a git change, reviewers get a copy of the whole project, not only the changed files. If a repository also holds papers no reviewer needs (contracts, plans, notes on people), list them in the config:
+
+```json
+"hidden_paths": [
+  { "folder": "~/code/shop", "paths": ["docs/internal", "legal", "notes/pricing.md"] }
+]
+```
+
+- `folder` is a clone of the repository on this machine. The entry also counts for its worktrees, for every other clone with the same history or one of the same remotes, after someone changes the remote, and for a copy with a new history that still has at least half of the hidden files in their places. Without a clone here, give `first_commits` (from `git rev-list --max-parents=0 HEAD`), and optionally `remote`.
+- `paths` are folders or files from the repository's top folder, without wildcards. Upper and lower case make no difference.
+- They are left out of everything a reviewer gets: the project copy, the patch, the prompt, the lock file summaries and the submodules. So is a file moved from or to such a path, any file with exactly the content a hidden one has or had in an earlier commit, and `.gitmodules` when it names a hidden path. Submitting a hidden file as a document, a related document or a rubric is refused, also through a link, and so is an exact copy of one as a document.
+- Reviewers are told how many changed files are missing, not which. You see the paths in the result, and the merge gate always sends such a change to a person.
+- Where review-bus cannot tell whether an entry applies (a shallow clone, one with `info/grafts`, a `folder` that is gone), it sends nothing and says why.
+
+`rb hidden <folder>` shows what is kept from reviewers in a repository, and paths that match no file. The list is only read from your config, never from the repository or the agent that submits, and it is read again before each round. Files that git ignores are never part of a git review and need no entry.
+
+What it cannot catch: text an agent copies out of a hidden file into another file, a page or its message; a hidden path that other files mention; a copy that was changed on the way, unless git sees it as a rename; a new repository made from the project with a new history and most hidden files moved or changed; a document that is an edited copy, or a copy in another format; and what earlier rounds or reviews already quoted.
 
 ## Connect an author agent
 
@@ -356,7 +377,7 @@ rb gate --history
 
 `rb post` asks for the claim token without showing it (scripts: `REVIEW_BUS_CLAIM_TOKEN`, or `--token-stdin`); it never takes the token as an argument, where it would land in shell history.
 
-More commands: `rb rubrics` lists every rubric you can name; `rb rubric-check <file or folder>` checks rubrics before you use them; `rb gate` answers whether a reviewed pull request could merge without a person (see Merge gate); `rb check-agy` tests the lock around an Antigravity reviewer; `rb pending`, `rb claim`, `rb post` and `rb release` are for pull reviewers; `rb serve` starts the HTTP server and inbox.
+More commands: `rb rubrics` lists every rubric you can name; `rb rubric-check <file or folder>` checks rubrics before you use them; `rb gate` answers whether a reviewed pull request could merge without a person (see Merge gate); `rb hidden <folder>` shows which files `hidden_paths` keeps from reviewers; `rb check-agy` tests the lock around an Antigravity reviewer; `rb pending`, `rb claim`, `rb post` and `rb release` are for pull reviewers; `rb serve` starts the HTTP server and inbox.
 
 `submit` and `respond --resubmit` wait for the reviewers and print the report (or stop once only pull reviewers are left); Ctrl-C cancels the review. Exit codes: 0 approved or awaiting sign-off, 2 changes requested, escalated or failed, 1 error. A person is the author, so no reviewer is skipped for being the same vendor. Run `rb --help` for all options.
 
@@ -514,7 +535,7 @@ rb gate --history --replay
 - Several sessions and `rb` can use the same reviews at once: every change to a review holds a lock shared by all processes, and a cancel from any of them stops the reviewers (the whole process group, forcefully if they ignore the polite signal).
 - Approvals (`allowed_reviewers`) are read from the config file again before each new round and merge, so revoking a reviewer takes effect without restarting sessions.
 - Custom `command` reviewers run with your own permissions, like any program you run: review-bus does not sandbox them. Use them for tests and scripts you trust; the Codex and Claude adapters are the read-only ones.
-- Whatever you submit is sent to the reviewer's vendor (OpenAI for Codex, Anthropic for Claude). Mark rubrics for confidential material with `confidential: true` and list approved reviewers in `allowed_reviewers`.
+- Whatever you submit is sent to the reviewer's vendor (OpenAI for Codex, Anthropic for Claude). Mark rubrics for confidential material with `confidential: true` and list approved reviewers in `allowed_reviewers`. A git review includes a copy of the whole project: `hidden_paths` keeps chosen folders and files out of it (see Keep files from reviewers).
 - Content under review is treated as data. Reviewer instructions come only from the rubric and the prompt.
 - `rb serve` listens on `127.0.0.1` only unless `http.allow_remote` is set, needs the token for `/mcp` and the inbox, and refuses requests with another `Host` or `Origin` (DNS rebinding, other sites' pages). The inbox keeps a random session id in an `HttpOnly`, `SameSite=Strict` cookie (never the token), and pages are served with a strict Content Security Policy. The inbox serves only files review-bus wrote and recorded in a round's snapshot (the Markdown, related documents, screenshots), never through a symlink, so never `review.json`. Browser posts must come from the inbox's own origin, port included. A bad request cannot stop the server.
 - Each review folder is readable by you only (mode 700), and its `review.json` and `report.md` too (mode 600), whatever your umask. A rubric whose front matter has a wrong type or an unknown key (for example `confidential: "true"` as text) is refused when a review is submitted, not only by `rb rubric-check`. Pull reviewer claim tokens are stored only as a SHA-256 hash, compared in constant time, and never appear in results, reports, the inbox's review pages or the `REVIEW_BUS_LOG` file. Documents sent as text are kept in the review folder only (never in the log), and removed if the review fails or is canceled before its first round. An answer after the deadline is refused.

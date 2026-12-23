@@ -1,18 +1,21 @@
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { copyFile, readFile } from "node:fs/promises";
 import path from "node:path";
 import { kindOf, toMarkdown } from "./convert.js";
-import { NoChangesError, snapshotGitAsync } from "./git.js";
+import type { HiddenRule } from "./config.js";
+import { NoChangesError, refuseHiddenAsync, snapshotGitAsync } from "./git.js";
+import { rulesHash, type Copied } from "./hidden.js";
 import { capturePages, type BrowserConfig } from "./pages.js";
 import type { ArtifactRef, ReviewRequest, Snapshot } from "./types.js";
 
 
 /**
  * Copies a document into the round folder, records its SHA-256 and writes the Markdown reviewers
- * read (r<n>/artifact.md). The original file is never modified.
+ * read (r<n>/artifact.md). The original file is never modified. copyFrom: where the file really is,
+ * when the path given may be a link.
  */
-export async function snapshotDocument(sourcePath: string, reviewDir: string, round: number): Promise<Snapshot> {
+export async function snapshotDocument(sourcePath: string, reviewDir: string, round: number, copyFrom = path.resolve(sourcePath)): Promise<Snapshot> {
   const abs = path.resolve(sourcePath);
   if (!existsSync(abs) || !statSync(abs).isFile()) throw new Error(`Artifact not found: ${abs}`);
   const ext = path.extname(abs).toLowerCase();
@@ -24,7 +27,7 @@ export async function snapshotDocument(sourcePath: string, reviewDir: string, ro
   // Copy first, then hash and convert the copy: the source may be saved again meanwhile, and the
   // hash must describe exactly what reviewers get.
   // Asynchronous: a large file on a slow volume must not hold up the server or the review id.
-  await copyFile(abs, path.join(reviewDir, file));
+  await copyFile(copyFrom, path.join(reviewDir, file));
   const sha256 = createHash("sha256").update(await readFile(path.join(reviewDir, file))).digest("hex");
   const converted = await toMarkdown(path.join(reviewDir, file), kind);
   if (!converted.markdown.trim()) throw new Error(`No text could be read from ${abs}.`);
@@ -41,18 +44,28 @@ export async function snapshotRound(
   round: number,
   browser: BrowserConfig,
   related: string[] = [],
+  /** hidden_paths from the config, and the rubric's file, which reviewers also read. */
+  hidden: { rules: HiddenRule[]; rubric?: string } = { rules: [] },
 ): Promise<Snapshot> {
   if (!artifact?.path && !artifact?.git && !pages.length) throw new Error("Nothing to review: give a document path, a git change or pages.");
   if (artifact?.path && artifact.git) throw new Error("Give either a document path or a git change, not both.");
+  // Before anything is copied: a document, a related one or a rubric must not bring a hidden file in.
+  // Links are followed once, here: what is checked is what is copied, wherever a link points later.
+  const real = new Map<string, string>();
+  for (const f of hidden.rules.length ? [artifact?.path, ...related] : []) if (f && existsSync(f)) real.set(path.resolve(f), realpathSync.native(f));
+  const whereItIs = (f: string) => real.get(path.resolve(f)) ?? path.resolve(f);
+  const copies: Copied[] = [];
+  await refuseHiddenAsync([artifact?.path, ...related, ...real.values(), hidden.rubric].filter((f): f is string => Boolean(f)), hidden.rules);
   mkdirSync(path.join(reviewDir, `r${round}`), { recursive: true });
 
   let snap: Snapshot;
   if (artifact?.path) {
-    snap = await snapshotDocument(artifact.path, reviewDir, round);
+    snap = await snapshotDocument(artifact.path, reviewDir, round, whereItIs(artifact.path));
+    copies.push({ source: whereItIs(artifact.path), copy: path.join(reviewDir, snap.file!) });
   } else if (artifact?.git) {
     try {
       // The worker also writes change.md: the full patch never passes through this thread.
-      const { info, sha256 } = await snapshotGitAsync(artifact.git, reviewDir, round);
+      const { info, sha256 } = await snapshotGitAsync(artifact.git, reviewDir, round, hidden.rules);
       const markdown_file = `r${round}/change.md`;
       snap = { kind: "git", sha256, markdown_file, warnings: [], git: info };
     } catch (err) {
@@ -63,6 +76,10 @@ export async function snapshotRound(
   } else {
     snap = { kind: "pages", sha256: "", markdown_file: null, warnings: [] };
   }
+
+  const rules = rulesHash(hidden.rules);
+  if (rules) snap.hidden_rules = rules;
+  if (hidden.rubric) snap.rubric_file = hidden.rubric;
 
   if (related.length) {
     const dirRel = `r${round}/related`;
@@ -76,7 +93,8 @@ export async function snapshotRound(
       if (!kind) throw new Error(`Unsupported related document type: ${abs}. Supported: .md, .markdown, .txt, .docx, .pdf.`);
       const base = `${dirRel}/${String(i + 1).padStart(2, "0")}-${path.basename(abs, path.extname(abs)).replace(/[^a-z0-9]+/gi, "-").slice(0, 40)}`;
       const copy = path.join(reviewDir, `${base}.original${path.extname(abs).toLowerCase()}`);
-      await copyFile(abs, copy); // hash and convert the same bytes, as for the main document
+      await copyFile(whereItIs(src), copy); // hash and convert the same bytes, as for the main document
+      copies.push({ source: whereItIs(src), copy });
       const data = await readFile(copy);
       const converted = await toMarkdown(copy, kind);
       const markdown_file = `${base}.md`;
@@ -88,6 +106,9 @@ export async function snapshotRound(
     }
     snap.sha256 = hash.digest("hex");
   }
+
+  // The copies themselves: a hidden file by another name, or one put in a checked file's place meanwhile.
+  await refuseHiddenAsync([...real.values()], hidden.rules, copies);
 
   if (pages.length) {
     const captured = await capturePages(pages, reviewDir, round, browser);

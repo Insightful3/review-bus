@@ -10,6 +10,7 @@ import { applyGroups, applyRepeatMatches, MERGE_SCHEMA, mergeFindings, mergeProm
 import { runStructured } from "./adapters/index.js";
 import { computeBlocking, severityOf, wouldBlock, type PolicyOptions } from "./policy.js";
 import { baseName, loadRubric } from "./rubrics.js";
+import { hiddenSince, refuseHiddenFiles } from "./hidden.js";
 import { describeArtifact, snapshotRound } from "./snapshot.js";
 import { checkPageUrl } from "./pages.js";
 import { asksWithoutFindings, ReviewerOutput, UnnamedChanges, reviewerOutputJsonSchema } from "./spec/reviewer-output.js";
@@ -18,7 +19,7 @@ import { checkEffort, resolveModelEffort, reviewerLabel, type ReviewerSpec } fro
 import type { ArtifactRef, AuthorInfo, Decision, Finding, FindingResponse, InlineDoc, Review, ReviewRequest, ReviewerRun, ReviewState, Round } from "./types.js";
 import { inlineName, inlinePaths, isInline, writeInline } from "./inline.js";
 import { decide, gateFacts, history, readOutcomes, recordOutcome, type GateRecord, type GateRequest, type Outcome } from "./gate.js";
-import { FULL_COMMIT, plainRemote } from "./git.js";
+import { FULL_COMMIT, plainRemote, refuseHiddenAsync } from "./git.js";
 
 /** What review_submit and rb submit pass in: like ReviewRequest, but a document may come as text. */
 export type SubmitRequest = Omit<ReviewRequest, "artifact" | "related"> & {
@@ -338,6 +339,21 @@ function packagesOk(f: Record<string, unknown>): boolean {
   return Object.keys(f.lock_jumps as object).every((l) => Object.hasOwn(names, l)) && (f.packages as number) >= changed; // at least one in each file that names any
 }
 
+/** Marks reviewers failed whose saved answer asks for changes but names none (versions before 0.7.1 kept them as done). */
+function failUnusable(round: Round, roundDir: string): void {
+  for (const run of round.reviewers) {
+    if (run.status !== "done" || run.verdict !== "changes_requested") continue;
+    let error: string | null;
+    try {
+      const saved = ReviewerOutput.parse(JSON.parse(readFileSync(path.join(roundDir, `${run.name}.json`), "utf8")));
+      error = asksWithoutFindings(saved) ? "asked for changes without naming any" : null;
+    } catch {
+      error = "asked for changes, but its saved answer is missing or damaged";
+    }
+    if (error) Object.assign(run, { status: "failed", verdict: null, error });
+  }
+}
+
 export class Engine {
   readonly store: Store;
   /** Rounds running in this process, keyed by review id. */
@@ -582,7 +598,10 @@ export class Engine {
     const dropStaging = () => rmSync(staging, { recursive: true, force: true });
     let snapshot;
     try {
-      snapshot = await snapshotRound(review.request.artifact, review.request.pages, staging, n, this.config.browser, review.request.related ?? []);
+      // Hidden paths as they are in the config now, like approvals: a session may be older than an entry.
+      const current = this.currentConfig();
+      const rubric = loadRubric(review.request.rubric, current.rubric_paths, current.rubric_packs).file;
+      snapshot = await snapshotRound(review.request.artifact, review.request.pages, staging, n, this.config.browser, review.request.related ?? [], { rules: current.hidden_paths, rubric });
     } catch (err) {
       dropStaging();
       // A new review that never got saved leaves nothing behind.
@@ -619,10 +638,20 @@ export class Engine {
       r.state = "in_review";
       r.history.push({ at: t, event: "round_started", detail: `round ${n}` });
       if (note) r.notes.push(note);
-      const hidden = snapshot.git?.only_left_out;
-      if (hidden?.length) {
+      const kept = snapshot.git?.hidden;
+      if (kept?.changed) {
         r.notes.push(
-          `Round ${n}: NOT A FULL REVIEW unless a reviewer opened the files. The prompt showed nothing of this change: the diffs of all its files (${hidden.slice(0, 5).join(", ")}${hidden.length > 5 ? ` and ${hidden.length - 5} more` : ""}) were left out as lock or binary files, with no summary. An approval does not mean the change was read.`,
+          `Round ${n}: ${kept.changed} changed file(s) were kept from all reviewers by hidden_paths (${kept.paths.join(", ")}): under such a path, moved from or to one, or with the content of a file there. This review says nothing about them.`,
+        );
+      }
+      for (const p of kept?.unmatched ?? []) {
+        const unmatched = `The hidden path ${p} matches no file of this project: check its spelling in hidden_paths. (Files git ignores never go to reviewers and need no entry.)`;
+        if (!r.notes.includes(unmatched)) r.notes.push(unmatched);
+      }
+      const unshown = snapshot.git?.only_left_out;
+      if (unshown?.length) {
+        r.notes.push(
+          `Round ${n}: NOT A FULL REVIEW unless a reviewer opened the files. The prompt showed nothing of this change: the diffs of all its files (${unshown.slice(0, 5).join(", ")}${unshown.length > 5 ? ` and ${unshown.length - 5} more` : ""}) were left out as lock or binary files, with no summary. An approval does not mean the change was read.`,
         );
       }
     };
@@ -758,6 +787,8 @@ export class Engine {
       }
       unanswered = round.findings.filter((f) => f.blocking && !f.response).map((f) => f.finding_id);
       if (opts.resubmit) return; // checked below; the answers are saved either way
+      // The same for a round that was finished before 0.7.1 and is closed only now.
+      failUnusable(round, this.store.roundDir(id, round.n));
       const failed = round.reviewers.filter((x) => x.status === "failed").map((x) => x.label);
       if (r.state === "changes_requested" && !unanswered.length && failed.length) {
         // The answers are kept, but an incomplete review cannot be closed as approved.
@@ -923,10 +954,10 @@ export class Engine {
     const repo = plainRemote(input.repo);
     if (!repo) throw new Error("The gate needs a repository address.");
     const req = { ...input, repo };
-    const config = this.currentConfig().gate;
+    const { gate: config, hidden_paths } = this.currentConfig();
     const review = this.get(req.review_id);
     const { reviews, unreadable } = this.gateScan();
-    const facts = gateFacts(req, review, reviews, (id) => this.store.dir(id), unreadable);
+    const facts = gateFacts(req, review, reviews, (id) => this.store.dir(id), unreadable, hidden_paths);
     const record: GateRecord = { at: now(), repo, pr: req.pr, target: req.target, target_sha: req.target_sha, head: req.head, author: req.author, facts, ...decide(facts, config), policy: config };
     this.store.update(req.review_id, (r) => {
       r.gate = [...(r.gate ?? []), record];
@@ -1224,13 +1255,25 @@ export class Engine {
     const paths = current instanceof Error ? this.config : current;
     const rubric = loadRubric(review.request.rubric, paths.rubric_paths, paths.rubric_packs);
     const snap = round.snapshot;
+    // This read may have found another file than the snapshot's check did: the one used is checked, and recorded.
+    let hiddenRubric = "";
+    if (!(current instanceof Error) && current.hidden_paths.length) {
+      await refuseHiddenAsync([rubric.file], current.hidden_paths).catch((err: Error) => (hiddenRubric = err.message));
+      if (snap.rubric_file !== rubric.file) {
+        snap.rubric_file = rubric.file;
+        this.store.update(id, (r) => {
+          const rd = r.rounds.find((x) => x.n === n);
+          if (rd) rd.snapshot.rubric_file = rubric.file;
+        });
+      }
+    }
     const text = snap.markdown_file ? readFileSync(path.join(reviewDir, snap.markdown_file), "utf8") : null;
     const images = screenshotFiles(snap).map((f) => path.join(reviewDir, f));
     const previous = review.rounds.find((r) => r.n === n - 1) ?? null;
     const related = (snap.related ?? []).map((r) => ({ name: path.basename(r.source_path), text: readFileSync(path.join(reviewDir, r.markdown_file), "utf8") }));
     // Older rounds' decisions and those carried from a followed review stay decided (v0.4).
     const history = historyFor(review.rounds, n, review.request.inherited ?? [], review.request.inherited_left_out ?? 0);
-    const prompt = buildPrompt(review.request, rubric, snap, text, snap.markdown_file ? path.basename(snap.markdown_file) : "", previous, related, history);
+    const prompt = hiddenRubric || buildPrompt(review.request, rubric, snap, text, snap.markdown_file ? path.basename(snap.markdown_file) : "", previous, related, history);
     writeFileSync(path.join(roundDir, "prompt.md"), prompt);
 
     // A cancel can come from another process (rb cancel, another session): watch the stored state.
@@ -1242,7 +1285,7 @@ export class Engine {
       }
     }, 1000);
     try {
-      await this.finishRound(id, n, review, round, prompt, images, roundDir, signal, current, rubric.meta, earlierSections(previous, history));
+      await this.finishRound(id, n, review, round, prompt, images, roundDir, signal, current, rubric.meta, earlierSections(previous, history), hiddenRubric);
     } finally {
       clearInterval(watcher);
     }
@@ -1258,6 +1301,8 @@ export class Engine {
       if (current instanceof Error) throw new Error(`Could not re-read the config, so nothing was sent: ${current.message}`);
       const meta = { ...review.rubric_meta, confidential: review.rubric_meta.confidential === true || rubricMeta.confidential === true };
       const allowed = this.allowedReviewers(review.request.rubric, meta, current);
+      const hidden = hiddenSince(review.rounds.at(-1)!.snapshot, current.hidden_paths, this.store.dir(review.id));
+      if (hidden) throw new Error(`${hidden}; nothing was sent`);
       return {
         adapterFor: (name) => current.adapters[name],
         dispatchError: (name) => {
@@ -1286,12 +1331,15 @@ export class Engine {
     current: Config | Error,
     rubricMeta: Record<string, unknown>,
     earlier = "",
+    /** Why nobody may get this round, found while its prompt was made. */
+    refusal = "",
   ): Promise<void> {
     // Last check before anything leaves the machine: approvals and reviewer definitions as they
     // are on disk right now, from the same read (a reviewer repointed to another provider runs as
     // configured now, not as configured when this server started), and the rubric the prompt was
     // built from: confidential if it was when submitted or is now.
-    const { dispatchError, adapterFor } = this.dispatchRules(review, rubricMeta, current);
+    const { dispatchError: ruledOut, adapterFor } = this.dispatchRules(review, rubricMeta, current);
+    const dispatchError = (name: string) => refusal || ruledOut(name);
     // Pull reviewers are not started: they wait until someone claims the work (review_claim).
     for (const run of round.reviewers.filter((r) => r.adapter === "pull")) {
       const refused = dispatchError(run.name);
@@ -1417,11 +1465,7 @@ export class Engine {
     const roundDir = this.store.roundDir(id, n);
     // An unusable answer saved by a version before 0.7.1, in a round that waited for a pull reviewer.
     const review = this.store.update(id, (r) => {
-      for (const run of r.rounds.find((x) => x.n === n)!.reviewers) {
-        if (run.status !== "done" || run.verdict !== "changes_requested") continue;
-        const saved = ReviewerOutput.parse(JSON.parse(readFileSync(path.join(roundDir, `${run.name}.json`), "utf8")));
-        if (asksWithoutFindings(saved)) Object.assign(run, { status: "failed", verdict: null, error: "asked for changes without naming any" });
-      }
+      failUnusable(r.rounds.find((x) => x.n === n)!, roundDir);
     });
     const round = review.rounds.find((r) => r.n === n)!;
     const outputs = round.reviewers
@@ -1580,9 +1624,12 @@ export class Engine {
     // not be built (a rubric renamed meanwhile) would lock the work until someone releases it.
     const before = this.get(id);
     if (before.state !== "in_review") throw new Error(`Review ${id} is ${before.state}; there is nothing to claim.`);
+    const hidden = hiddenSince(before.rounds.at(-1)!.snapshot, current.hidden_paths, this.store.dir(id));
+    if (hidden) throw new Error(`${hidden}. Nothing was sent.`);
     const expected = before.rounds.at(-1)!.n;
     const prompt = readFileSync(path.join(this.store.roundDir(id, expected), "prompt.md"), "utf8");
     const rubricNow = loadRubric(before.request.rubric, current.rubric_paths, current.rubric_packs);
+    refuseHiddenFiles([rubricNow.file], current.hidden_paths); // it may be another file by now
     const rubricText = rubricNow.body;
     const token = randomBytes(16).toString("hex");
     let n = 0;
@@ -1757,6 +1804,16 @@ export class Engine {
     return { file, image: rel.endsWith(".png") };
   }
 
+  /** A snapshot file for the web inbox; throws when hidden_paths covers the round it is of by now. */
+  inboxFile(id: string, rel: string): { file: string; image: boolean } | null {
+    const found = this.snapshotFile(id, rel);
+    const round = this.get(id).rounds.find((r) => rel.startsWith(`r${r.n}/`));
+    if (!found || !round) return null;
+    const hidden = hiddenSince(round.snapshot, this.currentConfig().hidden_paths, this.store.dir(id));
+    if (hidden) throw new Error(`${hidden}. The file is not shown.`);
+    return found;
+  }
+
   /** A snapshot file for whoever holds a live claim on the review (pull reviewers on another machine). */
   claimedFile(id: string, reviewer: string, token: string, rel: string): { file: string; image: boolean } {
     const review = this.get(id);
@@ -1768,6 +1825,8 @@ export class Engine {
     const current = this.currentConfig();
     const allowed = this.allowedReviewers(review.request.rubric, this.metaNow(review, current), current);
     if (allowed && !allowed.includes(reviewer)) throw new Error(`Reviewer "${reviewer}" is no longer approved for ${review.request.rubric}. Nothing was sent.`);
+    const hidden = hiddenSince(review.rounds.at(-1)!.snapshot, current.hidden_paths, this.store.dir(review.id));
+    if (hidden) throw new Error(`${hidden}. Nothing was sent.`);
     // Only the claimed round's files: an earlier round may hold a version the author replaced.
     const found = this.snapshotFile(id, rel, review.rounds.at(-1)!.n);
     if (!found) throw new Error(`${rel} is not a file of this round's snapshot. Use the paths review_claim lists (relative to the review folder).`);

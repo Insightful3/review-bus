@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { loadConfig } from "../src/config.js";
-import { absolutePath, CODEX_READ_PROFILE, codexReadProfile, runAdapter, type Platform } from "../src/adapters/index.js";
+import { absolutePath, CODEX_READ_PROFILE, codexReadProfile, runAdapter, tempStoreHint, type Platform } from "../src/adapters/index.js";
 
 // Real path: the profile names the folder as it really is (macOS keeps temp folders behind a link).
 const tmp = realpathSync(mkdtempSync(path.join(os.tmpdir(), "review-bus-codex-path-")));
@@ -254,4 +254,10 @@ test("the reviewer runs the program that was checked: a bare command never resol
   } finally {
     process.env.PATH = saved;
   }
+});
+
+test("a Codex failure with the reviews under a temp folder says so, on Linux only", () => {
+  assert.match(tempStoreHint("/tmp/reviews/rv_1/r1", "linux"), /stored under \/tmp.*storage\.documents/);
+  assert.equal(tempStoreHint("/tmp/reviews/rv_1/r1", "darwin"), "");
+  assert.equal(tempStoreHint("/srv/reviews/rv_1/r1", "linux"), "");
 });

@@ -38,6 +38,7 @@ Usage:
   rb gate --record <merged|fixed|rejected> --repo <url> --pr <number> --head <sha>
   rb gate --history [--replay]
   rb rubrics
+  rb hidden [folder]                   (what hidden_paths in the config keeps from reviewers in this repository)
   rb rubric-check <folder>
   rb check-agy                         (can an Antigravity reviewer read outside its review folder? one model call per agy reviewer)
   rb serve [--port 7777] [--host 127.0.0.1]
@@ -245,6 +246,11 @@ async function main() {
       console.error(`The check could not run: ${(err as Error).message}`);
       process.exitCode = 2;
     }
+    return;
+  }
+  if (cmd === "hidden") {
+    const { hiddenReport } = await import("./git.js");
+    console.log(hiddenReport(path.resolve(pos[0] ?? "."), loadConfig().hidden_paths));
     return;
   }
   const engine = new Engine(loadConfig());

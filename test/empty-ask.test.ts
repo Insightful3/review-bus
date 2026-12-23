@@ -185,6 +185,24 @@ test("an unusable answer saved before 0.7.1 does not let a waiting round end app
   assert.equal(run(done, "fake").error, "asked for changes without naming any");
 });
 
+test("a round finished before 0.7.1 with an unusable answer cannot be closed as approved by answering the other findings", async () => {
+  const e = engine("finished");
+  const r = await review(e, path.join(ROOT, "test/fixtures/proposal-bluefin.md"), ["fake", "once"]);
+  assert.equal(r.state, "changes_requested");
+  // As 0.7.0 left it: "once" done, its empty request for changes saved.
+  writeFileSync(path.join(e.store.roundDir(r.id, 1), "once.json"), JSON.stringify({ verdict: "changes_requested", summary: "lantern oblique marmalade", findings: [] }));
+  const answers = r.rounds[0].findings.map((f) => ({ finding_id: f.finding_id, status: "rejected" as const, note: "Agreed with the client." }));
+  await assert.rejects(e.respond(r.id, answers, { resubmit: false }), /is incomplete: reviewer\(s\) once.* failed/);
+  const now = e.get(r.id);
+  assert.deepEqual([now.state, run(now, "once").status], ["changes_requested", "failed"]);
+  assert.ok(now.rounds[0].findings.every((f) => f.response?.status === "rejected"));
+  // The same when the saved answer is gone: nobody can tell what it asked for.
+  const lost = await review(e, path.join(ROOT, "test/fixtures/proposal-bluefin.md"), ["fake", "once"]);
+  rmSync(path.join(e.store.roundDir(lost.id, 1), "once.json"));
+  const all = lost.rounds[0].findings.map((f) => ({ finding_id: f.finding_id, status: "rejected" as const, note: "Agreed with the client." }));
+  await assert.rejects(e.respond(lost.id, all, { resubmit: false }), /is incomplete: reviewer\(s\) once.* failed/);
+});
+
 test("the time saving takes counts: with too little left, the work is not sent again", async () => {
   const e = engine("late");
   editConfig("late", (c) => ((c.adapters as Record<string, { timeout_seconds: number }>).always.timeout_seconds = 6));

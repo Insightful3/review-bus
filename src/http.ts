@@ -332,7 +332,7 @@ export async function startHttp(engine: Engine, opts: { port: number; host: stri
           // documents and screenshots. Nothing from the project copy (a reviewed repo can track a
           // symlink to review.json, which holds claim tokens), and never through a symlink.
           const rel = parts.slice(3).map(decodeURIComponent).join("/");
-          const found = engine.snapshotFile(id, rel);
+          const found = engine.inboxFile(id, rel);
           if (!found) {
             send(res, 404, "Not found", "text/plain");
             return;
