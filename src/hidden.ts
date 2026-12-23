@@ -9,13 +9,23 @@ import type { HiddenRule } from "./config.js";
 import { EMPTY_TREE, gitBuf, RAW, repoIdentity, runGit } from "./git.js";
 import type { Snapshot } from "./types.js";
 
-/** Case and Unicode form are ignored: file systems that ignore them would open the same file. */
-const norm = (p: string) => p.normalize("NFC").toLowerCase();
+/**
+ * Case and Unicode form are ignored: file systems that ignore them would open the same file. Letter by
+ * letter, because toLowerCase of a whole word depends on the place (a Greek sigma at its end), and
+ * through upper case, which brings together letters with two small forms. A German sharp s is "ss".
+ */
+const norm = (p: string) => Array.from(p.normalize("NFC"), foldLetter).join("");
+function foldLetter(c: string): string {
+  const small = c.toLowerCase();
+  if (small === "\u00df") return "ss";
+  const back = small.toUpperCase().toLowerCase();
+  return back.length === small.length ? back : small;
+}
 
-/** Whether a path (from the repository's top folder) is one of the paths or lies under one. */
+/** Whether a path (from the repository's top folder) is one of the paths or lies under one; "" is the top folder itself. */
 export function isUnder(p: string, paths: string[]): boolean {
   const n = norm(p).replace(/\/+$/, "");
-  return paths.some((h) => n === norm(h) || n.startsWith(`${norm(h)}/`));
+  return paths.some((h) => h === "" || n === norm(h) || n.startsWith(`${norm(h)}/`));
 }
 
 /** The rules as a short hash, to see whether they changed since a snapshot; undefined without any. */
@@ -76,9 +86,11 @@ function onDisk(root: string, name: string, sha256: boolean): string | null {
 
 /**
  * For git: the paths and all under them in any case and Unicode form. A little too much, so isUnder decides: a star stands
- * for non-ASCII letters, and for k and i, which norm also makes of the Kelvin sign and the dotted capital I. */
+ * for non-ASCII letters, and for k, i and s, which norm also makes of some of those. */
 const pathspecs = (paths: string[]) =>
-  paths.map((p) => p.normalize("NFC").replace(/[\\*?[\]]/g, "\\$&").replace(/k|i?[^\x00-\x7f]+/gi, "*")).flatMap((p) => [`:(top,icase,glob)${p}`, `:(top,icase,glob)${p}/**`]);
+  paths.includes("")
+    ? [":(top)"]
+    : paths.map((p) => p.normalize("NFC").replace(/[\\*?[\]]/g, "\\$&").replace(/(?:[kis]|[^\x00-\x7f])+/gi, "*")).flatMap((p) => [`:(top,icase,glob)${p}`, `:(top,icase,glob)${p}/**`]);
 
 /** The files under the paths with every content they have now: in the index, HEAD, the commits given and on disk, ignored ones too. */
 function filesUnder(root: string, paths: string[], revs: string[], sha256 = usesSha256(root)): Map<string, Set<string>> {
@@ -95,7 +107,7 @@ function filesUnder(root: string, paths: string[], revs: string[], sha256 = uses
   const onDiskNow = runGit(root, ["ls-files", "-z", "--cached", "--others", "--", ...pathspecs(paths)], { maxBuffer: 512 * 1024 * 1024, env: { LC_ALL: "C" } });
   if (onDiskNow.error || onDiskNow.status !== 0) throw new Error(`hidden_paths: the files of ${root} could not be listed: ${onDiskNow.error?.message ?? onDiskNow.stderr.toString().trim()}`);
   // Git only warns about a folder it cannot open: hidden files in there could not be compared with anything.
-  for (const [, dir] of onDiskNow.stderr.toString().matchAll(/could not open directory '(.*?)\/?'/g)) {
+  for (const [, dir] of onDiskNow.stderr.toString().matchAll(/could not open directory '(.*?)\/?': /g)) {
     if (isUnder(dir, paths) || paths.some((p) => isUnder(p, [dir]))) throw new Error(`hidden_paths: the folder ${dir} in ${root} cannot be read, so its files cannot be told apart from others. Nothing was sent.`);
   }
   for (const name of fields(onDiskNow.stdout)) {
@@ -104,7 +116,27 @@ function filesUnder(root: string, paths: string[], revs: string[], sha256 = uses
   return found;
 }
 
-/** Every content a file under the paths has now or had in any commit: a file moved out long ago still has it. */
+/**
+ * The repositories checked out under the paths (submodules and others), or around one of them, each
+ * with what is hidden in it. The repository around them knows none of their files.
+ */
+function repositoriesUnder(root: string, paths: string[], revs: string[]): { top: string; paths: string[] }[] {
+  const links = [null, ...headOf(root), ...revs].flatMap((t) => entriesOf(root, t)).filter((e) => e.mode === GITLINK).map((e) => e.path);
+  // Git lists a repository that is no submodule as one name with a slash at its end, and nothing in it.
+  const others = fields(gitBuf(root, ["ls-files", "-z", "--others", "--", ...pathspecs(paths)])).filter((n) => n.endsWith("/"));
+  // Around a path: any folder above it that is a repository of its own.
+  for (const p of paths) for (let up = path.posix.dirname(p); up !== "."; up = path.posix.dirname(up)) others.push(asBytes(up));
+  const out: { top: string; paths: string[] }[] = [];
+  for (const name of new Set([...links, ...others].map((n) => n.replace(/\/$/, "")))) {
+    const rel = asText(name);
+    const inside = isUnder(rel, paths) ? [""] : paths.filter((p) => isUnder(p, [rel])).map((p) => p.split("/").slice(rel.split("/").length).join("/"));
+    const top = path.join(root, rel);
+    if (inside.length && lstatSync(top, { throwIfNoEntry: false })?.isDirectory() && existsSync(path.join(top, ".git"))) out.push({ top, paths: inside });
+  }
+  return out;
+}
+
+/** Every content a file under the paths has now or had in any commit: a file moved out long ago still has it. Repositories checked out in there count too. */
 function contentsUnder(root: string, paths: string[], revs: string[] = [], sha256 = usesSha256(root)): Set<string> {
   const ids = new Set([...filesUnder(root, paths, revs, sha256).values()].flatMap((x) => [...x]));
   const same = usesSha256(root) === sha256;
@@ -120,6 +152,7 @@ function contentsUnder(root: string, paths: string[], revs: string[] = [], sha25
     if (before !== GITLINK) add(from);
     if (after !== GITLINK) add(to);
   }
+  for (const inner of repositoriesUnder(root, paths, revs)) for (const id of contentsUnder(inner.top, inner.paths, [], sha256)) ids.add(id);
   return ids;
 }
 
@@ -334,6 +367,24 @@ export function hiddenSince(snap: Snapshot, rules: HiddenRule[], dir: string): s
   }
 }
 
+/**
+ * Why a new version of a document may not be made from its earlier ones: the file they came from, or
+ * a text it had, is hidden by now. Goes back to the last version the author gave as a file; a version
+ * made from edits lies in the review's own folder and no longer says where it came from.
+ */
+export function hiddenOrigin(snaps: Snapshot[], rules: HiddenRule[], dir: string): string | null {
+  if (!rules.length) return null;
+  const own = path.resolve(dir) + path.sep;
+  for (const snap of [...snaps].reverse()) {
+    if (!snap.source_path || !snap.file) return null;
+    if (isHiddenFile(snap.source_path, rules) || hasHiddenContent(path.join(dir, snap.file), snap.source_path, rules)) {
+      return "hidden_paths in the config now covers the document this review is about";
+    }
+    if (!path.resolve(snap.source_path).startsWith(own)) return null;
+  }
+  return null;
+}
+
 /** How many changed files of a reviewed change the rules hide now, counted as a snapshot would; null when they hide the whole repository. */
 export function changedHidden(g: { repo_root: string; base_sha: string; head_sha: string }, rules: HiddenRule[]): number | null {
   if (isHiddenFile(g.repo_root, rules)) return null;
@@ -409,7 +460,9 @@ function toLeaveOut(root: string, { paths, entries }: Hidden, range: string[], b
   // And in the entries' own folders: another clone may hold hidden files that were never committed.
   const top = realpathSync(root);
   for (const entry of entries) {
-    const { folder } = folderOf(entry);
+    const { folder, problem } = folderOf(entry);
+    // An entry that fits by its remote alone: hidden files that were never committed are only in its folder.
+    if (!folder && problem && !entry.first_commits.length) throw unusable(problem);
     if (folder && folder !== top) for (const id of contentsUnder(folder, entry.paths, [], sha256)) ids.add(id);
   }
   const matched = new Set<string>();

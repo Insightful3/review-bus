@@ -27,7 +27,7 @@ import { GitSpec } from "./git.js";
 import { ReviewerSpec, Vendor } from "./settings.js";
 import { describeArtifact } from "./snapshot.js";
 import { listRubrics } from "./rubrics.js";
-import { renderSummary } from "./store.js";
+import { hiddenForAuthor, renderSummary } from "./store.js";
 import type { AuthorInfo, Finding, Review } from "./types.js";
 
 /** The version from package.json, reported to MCP clients. */
@@ -76,6 +76,7 @@ function resultPayload(review: Review, includeAdvisory: boolean, full = false) {
     author: review.author,
     notice: typeof review.rubric_meta.report_notice === "string" ? review.rubric_meta.report_notice : null,
     notes: review.notes,
+    ...(hiddenForAuthor(review) ? { hidden_paths: hiddenForAuthor(review) } : {}),
     reviewers: (round?.reviewers ?? []).map((r) => ({
       name: r.name,
       label: r.label,

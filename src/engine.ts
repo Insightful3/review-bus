@@ -5,12 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { runAdapter, type AdapterResult, type ReviewJob } from "./adapters/index.js";
 import { loadConfig, type Config } from "./config.js";
-import { buildPrompt, earlierSections, historyFor, HISTORY_LIMITS, isRepeat, repeatTargets, screenshotFiles, shownDecisions, toDecision } from "./prompt.js";
+import { buildPrompt, rubricPart, earlierSections, historyFor, HISTORY_LIMITS, isRepeat, repeatTargets, screenshotFiles, shownDecisions, toDecision } from "./prompt.js";
 import { applyGroups, applyRepeatMatches, MERGE_SCHEMA, mergeFindings, mergePrompt, REPEAT_SCHEMA, repeatPrompt, type CanBlock, type Merged, type Raised } from "./merge.js";
 import { runStructured } from "./adapters/index.js";
 import { computeBlocking, severityOf, wouldBlock, type PolicyOptions } from "./policy.js";
 import { baseName, loadRubric } from "./rubrics.js";
-import { hiddenSince, refuseHiddenFiles } from "./hidden.js";
+import { hiddenOrigin, hiddenSince, refuseHiddenFiles } from "./hidden.js";
 import { describeArtifact, snapshotRound } from "./snapshot.js";
 import { checkPageUrl } from "./pages.js";
 import { asksWithoutFindings, ReviewerOutput, UnnamedChanges, reviewerOutputJsonSchema } from "./spec/reviewer-output.js";
@@ -641,13 +641,12 @@ export class Engine {
       const kept = snapshot.git?.hidden;
       if (kept?.changed) {
         r.notes.push(
-          `Round ${n}: ${kept.changed} changed file(s) were kept from all reviewers by hidden_paths (${kept.paths.join(", ")}): under such a path, moved from or to one, or with the content of a file there. This review says nothing about them.`,
+          `Round ${n}: ${kept.changed} changed file(s) were kept from all reviewers by hidden_paths: under such a path, moved from or to one, or with the content of a file there. This review says nothing about them.`,
         );
       }
-      for (const p of kept?.unmatched ?? []) {
-        const unmatched = `The hidden path ${p} matches no file of this project: check its spelling in hidden_paths. (Files git ignores never go to reviewers and need no entry.)`;
-        if (!r.notes.includes(unmatched)) r.notes.push(unmatched);
-      }
+      // Notes are in the report, which the inbox shows to whoever claims the work: no names here (see hiddenForAuthor).
+      const unmatched = "A path in hidden_paths matches no file of this project: check its spelling; rb hidden <folder> shows which. (Files git ignores never go to reviewers and need no entry.)";
+      if (kept?.unmatched.length && !r.notes.includes(unmatched)) r.notes.push(unmatched);
       const unshown = snapshot.git?.only_left_out;
       if (unshown?.length) {
         r.notes.push(
@@ -734,6 +733,11 @@ export class Engine {
     const authorFile = opts.changes
       ? ([...before.rounds].reverse().map((rd) => rd.snapshot?.source_path).find((p) => p && !path.resolve(p).startsWith(ownDir)) ?? null)
       : null;
+    if (opts.resubmit && (opts.changes || !opts.artifact)) {
+      // The next version comes from what review-bus kept: the file that came from may be hidden by now.
+      const hidden = hiddenOrigin(before.rounds.map((rd) => rd.snapshot), this.currentConfig().hidden_paths, this.store.dir(id));
+      if (hidden) throw new Error(`${hidden}. Nothing was sent.`);
+    }
     if (opts.changes && before.rounds.length) {
       opts = { ...opts, artifact: changedVersion(before, this.store.dir(id), opts.changes), changes: undefined };
     }
@@ -1068,13 +1072,13 @@ export class Engine {
   /**
    * The config as it is on disk now, for decisions about what may be sent where (approvals can be
    * revoked while a server keeps running). Fails closed: if the file cannot be read, nothing is sent.
+   * A server that started without a config file looks for one each time: the first may be made later.
    */
   private currentConfig(): Config {
-    if (!this.config.config_file) return this.config;
     try {
-      return loadConfig(this.config.config_file);
+      return this.config.config_file ? loadConfig(this.config.config_file) : loadConfig();
     } catch (err) {
-      throw new Error(`Could not re-read ${this.config.config_file}, so nothing was sent: ${(err as Error).message}`);
+      throw new Error(`Could not re-read ${this.config.config_file ?? "the config"}, so nothing was sent: ${(err as Error).message}`);
     }
   }
 
@@ -1631,6 +1635,10 @@ export class Engine {
     const rubricNow = loadRubric(before.request.rubric, current.rubric_paths, current.rubric_packs);
     refuseHiddenFiles([rubricNow.file], current.hidden_paths); // it may be another file by now
     const rubricText = rubricNow.body;
+    // Versions before 0.8.0 did not record which rubric file is in the prompt: it is known only if it is today's.
+    if (current.hidden_paths.length && !before.rounds.at(-1)!.snapshot.rubric_file && !prompt.includes(rubricPart(rubricNow))) {
+      throw new Error("This review was prepared by an older review-bus with another rubric text than today's, and hidden_paths in the config may cover where that came from. Nothing was sent. Cancel the review and submit the work again.");
+    }
     const token = randomBytes(16).toString("hex");
     let n = 0;
     let claimedAt = "";

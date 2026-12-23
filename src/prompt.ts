@@ -238,6 +238,9 @@ ${pages.map(pageSection).join("\n\n")}
 `;
 }
 
+/** The rubric's part of a prompt, up to the heading after it: so a prompt with more in that place does not pass for this one. */
+export const rubricPart = (rubric: { name: string; body: string }) => `## Rubric: ${rubric.name}\n\n${rubric.body}\n\n## What the author intends\n\n`;
+
 export function buildPrompt(
   req: ReviewRequest,
   rubric: Rubric,
@@ -253,13 +256,7 @@ export function buildPrompt(
 
 You are read-only. Do not modify, create or delete any file.
 
-## Rubric: ${rubric.name}
-
-${rubric.body}
-
-## What the author intends
-
-${req.intent || "(not stated)"}
+${rubricPart(rubric)}${req.intent || "(not stated)"}
 
 ## Author's assumptions
 

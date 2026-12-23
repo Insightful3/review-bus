@@ -281,8 +281,14 @@ function repeatText(r: NonNullable<Finding["repeat"]>): string {
   return `Repeats ${r.of} (${what}${r.reason ? `: ${r.reason}` : ""}), ${r.by === "model" ? "found by the repeat check" : "marked by the reviewer"}; a repeat blocks only if critical, or high and certain`;
 }
 
-/** includeAdvisory: list advisory findings too; full (default): each in full, else one line each. */
-export function renderSummary(review: Review, includeAdvisory = true, full = true): string {
+/** What hidden_paths kept from the reviewers, by path: for the author's result only. Reviewers can read the notes and the report, and get the number. */
+export function hiddenForAuthor(review: Review): { paths: string[]; unmatched: string[]; changed: number } | null {
+  const h = review.rounds.at(-1)?.snapshot.git?.hidden;
+  return h && (h.changed || h.unmatched.length) ? { paths: h.paths, unmatched: h.unmatched, changed: h.changed } : null;
+}
+
+/** includeAdvisory: list advisory findings too; full (default): each in full, else one line each; forAuthor: name the hidden paths. */
+export function renderSummary(review: Review, includeAdvisory = true, full = true, forAuthor = true): string {
   const round = review.rounds.at(-1);
   const lines: string[] = [`# Review ${review.id}`, ""];
   if (typeof review.rubric_meta.report_notice === "string") lines.push(`> ${review.rubric_meta.report_notice}`, "");
@@ -349,8 +355,10 @@ export function renderSummary(review: Review, includeAdvisory = true, full = tru
       const said = g.mode === "shadow" ? `would ${g.answer === "pass" ? "pass" : "ask a person"} (shadow mode)` : g.answer === "pass" ? "pass" : "a person must decide";
       lines.push(`- Merge gate: ${said}, score ${g.score} (threshold ${g.threshold}), PR ${g.pr} head ${g.head.slice(0, 12)}, ${g.at}${g.stops.length ? `; ${g.stops.length} hard stop(s): ${g.stops.slice(0, 3).join("; ")}${g.stops.length > 3 ? "; ..." : ""}` : ""}`);
     }
-    if (review.notes.length) {
+    const hidden = forAuthor ? hiddenForAuthor(review) : null;
+    if (review.notes.length || hidden) {
       lines.push("", "## Notes", "", ...review.notes.map((n) => `- ${n}`));
+      if (hidden) lines.push(`- hidden_paths here: ${hidden.paths.join(", ")}${hidden.unmatched.length ? `. Matches no file: ${hidden.unmatched.join(", ")}` : ""}. Reviewers are not told these names.`);
     }
     lines.push("", "## Reviewers", "");
     for (const r of round.reviewers) {
@@ -397,5 +405,5 @@ function renderReport(review: Review): string {
     const body = r.findings.length ? r.findings.map(findingLine).join("\n") : "No findings.";
     return `\n## Round ${r.n} (earlier)\n\nReviewers: ${r.reviewers.map((x) => x.label).join(", ")}\n\n${body}\n`;
   });
-  return renderSummary(review, true) + earlier.join("") + "\n## History\n\n" + history.join("\n") + "\n";
+  return renderSummary(review, true, true, false) + earlier.join("") + "\n## History\n\n" + history.join("\n") + "\n";
 }
