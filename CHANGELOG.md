@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 (2026-12-23)
 
 - **Keep files from reviewers.** A git review gives reviewers a copy of the whole project. `hidden_paths` in the config lists folders and files, per repository, that no reviewer ever gets: not in the project copy, the patch, the prompt, lock file summaries or submodules, also after a move, in another clone or with a changed remote. Hidden documents, related documents and rubrics are refused, also through links. Reviewers are told how many changed files are missing, the result names the paths, and the merge gate always sends such a change to a person. Where it is unclear whether an entry applies, nothing is sent.
 - `rb hidden <folder>` shows what is kept from reviewers in a repository, and paths that match no file.
