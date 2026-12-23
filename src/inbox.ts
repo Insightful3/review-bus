@@ -168,18 +168,58 @@ ${msg ? `<p class="msg">${esc(msg)}</p>` : ""}${claimForms}${releaseForms}${sign
 const IMPACTS = ["critical", "high", "medium", "low"];
 const LIKELIHOODS = ["certain", "likely", "possible", "remote"];
 
-function findingFields(): string {
+/** One finding's fields; `sent` fills them with what the person typed before (row `i` of the form). */
+function findingFields(sent?: URLSearchParams, i = 0): string {
+  const typed = (k: string) => sent?.getAll(k)[i] ?? "";
   const opt = (values: string[], selected: string) => values.map((v) => `<option${v === selected ? " selected" : ""}>${v}</option>`).join("");
+  const input = (k: string, label: string) => `<input type="text" name="${k}" aria-label="${label}"${typed(k) ? ` value="${esc(typed(k))}"` : ""}>`;
+  // The line break after the tag is dropped by browsers, so one the person typed first is kept.
+  const area = (k: string, label: string) => `<textarea name="${k}" aria-label="${label}">${typed(k) ? `\n${esc(typed(k))}` : ""}</textarea>`;
   // Inputs sit inside their labels, so every field is named for screen readers without ids
   // (rows are cloned from a template).
-  return `<fieldset class="finding"><legend>Finding</legend><label>Claim: what is wrong<input type="text" name="f_claim" aria-label="Claim"></label>
-<div class="row"><label>Impact<select name="f_impact" aria-label="Impact">${opt(IMPACTS, "medium")}</select></label><label>Likelihood<select name="f_likelihood" aria-label="Likelihood">${opt(LIKELIHOODS, "likely")}</select></label></div>
-<label>Failure scenario: when does it cause harm (a finding without one never blocks)<textarea name="f_failure" aria-label="Failure scenario"></textarea></label>
-<label>Evidence: why you think so<textarea name="f_evidence" aria-label="Evidence"></textarea></label>
-<div class="row"><label>Section or file<input type="text" name="f_section" aria-label="Section or file"></label><label>Exact quote (optional)<input type="text" name="f_quote" aria-label="Exact quote"></label></div>
-<label>Suggested fix (optional)<textarea name="f_fix" aria-label="Suggested fix"></textarea></label>
-<label>Repeats an earlier finding (its id from the previous round or Decided earlier, optional)<input type="text" name="f_repeats" aria-label="Repeats an earlier finding"></label>
-<label>Challenges an assumption the author stated<select name="f_challenge" aria-label="Challenges an assumption"><option value="no">no</option><option value="yes">yes</option></select></label></fieldset>`;
+  return `<fieldset class="finding"><legend>Finding</legend><label>Claim: what is wrong${input("f_claim", "Claim")}</label>
+<div class="row"><label>Impact<select name="f_impact" aria-label="Impact">${opt(IMPACTS, typed("f_impact") || "medium")}</select></label><label>Likelihood<select name="f_likelihood" aria-label="Likelihood">${opt(LIKELIHOODS, typed("f_likelihood") || "likely")}</select></label></div>
+<label>Failure scenario: when does it cause harm (a finding without one never blocks)${area("f_failure", "Failure scenario")}</label>
+<label>Evidence: why you think so${area("f_evidence", "Evidence")}</label>
+<div class="row"><label>Section or file${input("f_section", "Section or file")}</label><label>Exact quote (optional)${input("f_quote", "Exact quote")}</label></div>
+<label>Suggested fix (optional)${area("f_fix", "Suggested fix")}</label>
+<label>Repeats an earlier finding (its id from the previous round or Decided earlier, optional)${input("f_repeats", "Repeats an earlier finding")}</label>
+<label>Challenges an assumption the author stated<select name="f_challenge" aria-label="Challenges an assumption">${opt(["no", "yes"], typed("f_challenge") || "no")}</select></label></fieldset>`;
+}
+
+/** The answer form of a claimed review. `sent`: an answer that could not be recorded, filled in again. */
+function answerForm(id: string, reviewer: string, token: string, sent?: URLSearchParams): string {
+  const verdicts = [["changes_requested", "changes requested"], ["approve", "approve"], ["comment", "comment"]];
+  const chosen = sent?.get("verdict") ?? "changes_requested";
+  const summary = sent?.get("summary") ?? "";
+  // Bounded: every row sent back is a whole fieldset.
+  const rows = Math.min(50, Math.max(1, sent?.getAll("f_claim").length ?? 1));
+  return `<form method="post" action="/inbox/claim/${esc(id)}/${esc(reviewer)}/post" class="card">
+<input type="hidden" name="claim_token" value="${esc(token)}">
+<div class="row"><label>Verdict<select name="verdict" aria-label="Verdict">${verdicts.map(([v, label]) => `<option value="${v}"${v === chosen ? " selected" : ""}>${label}</option>`).join("")}</select></label></div>
+<label>Summary<textarea name="summary" aria-label="Summary">${summary ? `\n${esc(summary)}` : ""}</textarea></label>
+<p class="muted">One finding per problem. Leave the claim empty to skip a finding; with no findings, send an approval or a comment.</p>
+<div id="findings">${Array.from({ length: rows }, (_, i) => findingFields(sent, i)).join("")}</div>
+<template id="finding-template">${findingFields()}</template>
+<p><button type="button" class="secondary" id="add-finding">Add another finding</button></p>
+<p><button>Send the review</button></p>
+<details><summary>Decline instead</summary><label>Why you cannot review this<textarea name="decline"></textarea></label><p class="muted">With a reason here, the findings above are ignored.</p></details>
+</form>`;
+}
+
+/**
+ * An answer that was not recorded, with everything the person typed. The claim token is only ever in
+ * the form (review-bus stores its hash), so a plain error page would lose the claim and the answer.
+ */
+export function renderAnswerAgain(id: string, reviewer: string, sent: URLSearchParams, message: string): string {
+  return page(
+    `Review ${id}`,
+    `<p><a href="/inbox/review/${esc(id)}">Back to the review</a></p>
+<h1>Reviewing ${esc(id)} as ${esc(reviewer)}</h1>
+<p class="msg err">${esc(message)}</p>
+<h2>Your answer</h2>
+${answerForm(id, reviewer, sent.get("claim_token") ?? "", sent)}`,
+  );
 }
 
 export function renderClaimPage(engine: Engine, work: ClaimedWork, by: string): string {
@@ -200,17 +240,7 @@ ${work.patch_file ? `<p><a href="/inbox/review/${esc(work.review_id)}/file/${wor
 ${images.map((f) => `<img class="shot" loading="lazy" alt="Screenshot" src="/inbox/review/${esc(work.review_id)}/file/${f.split("/").map(encodeURIComponent).join("/")}">`).join("")}
 <details class="card"><summary>Everything an agent reviewer gets (instructions, related documents, the change)</summary><div class="report">${esc(work.prompt)}</div></details>
 <h2>Your answer</h2>
-<form method="post" action="/inbox/claim/${esc(work.review_id)}/${esc(work.reviewer)}/post" class="card">
-<input type="hidden" name="claim_token" value="${esc(work.token)}">
-<div class="row"><label>Verdict<select name="verdict" aria-label="Verdict"><option value="changes_requested">changes requested</option><option value="approve">approve</option><option value="comment">comment</option></select></label></div>
-<label>Summary<textarea name="summary" aria-label="Summary"></textarea></label>
-<p class="muted">One finding per problem. Leave the claim empty to skip a finding; with no findings, send an approval.</p>
-<div id="findings">${findingFields()}</div>
-<template id="finding-template">${findingFields()}</template>
-<p><button type="button" class="secondary" id="add-finding">Add another finding</button></p>
-<p><button>Send the review</button></p>
-<details><summary>Decline instead</summary><label>Why you cannot review this<textarea name="decline"></textarea></label><p class="muted">With a reason here, the findings above are ignored.</p></details>
-</form>`,
+${answerForm(work.review_id, work.reviewer, work.token)}`,
   );
 }
 
@@ -221,7 +251,7 @@ export const INBOX_JS = `document.getElementById("add-finding")?.addEventListene
 `;
 
 /** Builds reviewer output JSON from the answer form; rows without a claim are skipped. */
-export function answerFromForm(form: URLSearchParams): unknown {
+export function answerFromForm(form: URLSearchParams): { verdict: string; summary: string; findings: unknown[] } {
   const all = (k: string) => form.getAll(k);
   const claims = all("f_claim");
   const pick = (k: string, i: number) => (all(k)[i] ?? "").trim();

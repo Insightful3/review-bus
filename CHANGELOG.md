@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: a review could end as approved although a reviewer asked for changes.** That happened when the reviewer named no finding, because the state follows from the findings (seen once: a valid answer whose summary was random words). Such a reviewer is now asked once more in the same round, within its `timeout_seconds`. If that gives no usable answer either, it counts as failed with the reason, and the review is not approved. The other reviewers' answers stay.
+- A person or agent that answers as a pull reviewer cannot send such an answer: it is refused with an explanation, and the claim stays. The web inbox gives the form back with everything that was typed.
+
 ## 0.7.0 (2026-12-21)
 
 - **Antigravity reviewers are locked to their review folder on Linux too,** with `bwrap` (the `bubblewrap` package): agy gets its program, the review folder and a throwaway home folder, and nothing else exists for it. It cannot start any other process, not even a program from the project under review. Its sign-in is a copy it cannot change, emptied seconds after agy has read it. Where `bwrap` is missing or blocked, the reviewer still fails and says why.

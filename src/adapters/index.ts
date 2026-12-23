@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { cp, readFile, rm } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import path from "node:path";
@@ -93,6 +93,8 @@ async function runCodex(cfg: AdapterConfig, job: ReviewJob): Promise<RawResult> 
   const schemaFile = path.join(job.outDir, `${job.reviewerName}.schema.json`);
   const outFile = path.join(job.outDir, `${job.reviewerName}.out.json`);
   writeFileSync(schemaFile, JSON.stringify(job.schema ?? reviewerOutputJsonSchema(), null, 2));
+  // A reviewer can run twice in a round: an answer left by the first run must not pass for the second's.
+  rmSync(outFile, { force: true });
   const isolation = codexIsolation(cfg.command);
   const args = [
     "exec",
@@ -373,6 +375,7 @@ async function runCodexReview(cfg: AdapterConfig, job: ReviewJob): Promise<RawRe
     throw err;
   }
   const outFile = path.join(job.outDir, `${job.reviewerName}.native.md`);
+  rmSync(outFile, { force: true });
 
   const isolation = codexIsolation(cfg.command);
   const args = ["exec", "review", "--uncommitted", ...isolation.args, "--output-last-message", outFile, ...codexModelArgs(job), ...cfg.args];

@@ -40,6 +40,22 @@ process.stdin.on("end", async () => {
     console.error("fake reviewer: asked to fail");
     process.exit(1);
   }
+  // --empty-ask=N: the first N answers of a round ask for changes but name none (made-up words).
+  const empty = Number(process.argv.find((a) => a.startsWith("--empty-ask="))?.split("=")[1] ?? 0);
+  if (empty) {
+    const fs = await import("node:fs");
+    const file = `${process.env.REVIEW_BUS_ROUND_DIR}/empty-ask-calls`;
+    fs.appendFileSync(file, "x");
+    const calls = fs.readFileSync(file, "utf8").length;
+    if (calls <= empty) {
+      process.stdout.write(JSON.stringify({ verdict: "changes_requested", summary: "lantern oblique seven marmalade ".repeat(20), findings: [] }));
+      return;
+    }
+    // The call after those: --then-fail fails, --then-sleep=ms is slow.
+    if (process.argv.includes("--then-fail")) process.exit(1);
+    const slow = Number(process.argv.find((a) => a.startsWith("--then-sleep="))?.split("=")[1] ?? 0);
+    if (slow) await new Promise((r) => setTimeout(r, slow));
+  }
   if (mode === "bad-json") {
     process.stdout.write("not json");
     return;

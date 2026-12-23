@@ -280,7 +280,7 @@ Review stage: ${req.stage}
 - location.section is the nearest heading${snap.kind === "git" ? " or function" : ""}. location.path is ${snap.kind === "git" ? "the file path relative to the project root" : snap.kind === "pages" ? "the page URL" : `"${artifactName}"`}. Use null for unknown fields.
 - Set assumption_challenge to true when the finding questions one of the author's assumptions rather than the work itself.
 - confidence is your confidence from 0 to 1 that the finding is real.
-- verdict: approve when nothing needs to change, changes_requested when something should change, comment otherwise.
+- verdict: approve when nothing needs to change, changes_requested when something should change (with at least one finding that says what), comment otherwise.
 - Do not repeat the same issue in several findings.
 - repeats: the id of an earlier finding this one repeats (from the previous round or Decided earlier, for example r1.f3 or rv_.../r1.f3), else null.
 ${earlierSections(previous, history)}

@@ -3,7 +3,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runAdapter } from "./adapters/index.js";
+import { runAdapter, type AdapterResult, type ReviewJob } from "./adapters/index.js";
 import { loadConfig, type Config } from "./config.js";
 import { buildPrompt, earlierSections, historyFor, HISTORY_LIMITS, isRepeat, repeatTargets, screenshotFiles, shownDecisions, toDecision } from "./prompt.js";
 import { applyGroups, applyRepeatMatches, MERGE_SCHEMA, mergeFindings, mergePrompt, REPEAT_SCHEMA, repeatPrompt, type CanBlock, type Merged, type Raised } from "./merge.js";
@@ -12,7 +12,7 @@ import { computeBlocking, severityOf, wouldBlock, type PolicyOptions } from "./p
 import { baseName, loadRubric } from "./rubrics.js";
 import { describeArtifact, snapshotRound } from "./snapshot.js";
 import { checkPageUrl } from "./pages.js";
-import { ReviewerOutput, reviewerOutputJsonSchema } from "./spec/reviewer-output.js";
+import { asksWithoutFindings, NAME_A_FINDING, ReviewerOutput, reviewerOutputJsonSchema } from "./spec/reviewer-output.js";
 import { newReviewId, Store } from "./store.js";
 import { checkEffort, resolveModelEffort, reviewerLabel, type ReviewerSpec } from "./settings.js";
 import type { ArtifactRef, AuthorInfo, Decision, Finding, FindingResponse, InlineDoc, Review, ReviewRequest, ReviewerRun, ReviewState, Round } from "./types.js";
@@ -1047,6 +1047,14 @@ export class Engine {
     }
   }
 
+  private configOrError(): Config | Error {
+    try {
+      return this.currentConfig();
+    } catch (err) {
+      return err as Error;
+    }
+  }
+
   private pickReviewers(
     requested: ReviewerSpec[],
     author: AuthorInfo,
@@ -1212,12 +1220,7 @@ export class Engine {
     const roundDir = this.store.roundDir(id, n);
     // One read of the config and one rubric for both the prompt and the approval check at dispatch:
     // the rubric folders may change while a slow snapshot runs, and the two must not disagree.
-    let current: Config | Error;
-    try {
-      current = this.currentConfig();
-    } catch (err) {
-      current = err as Error;
-    }
+    const current = this.configOrError();
     const paths = current instanceof Error ? this.config : current;
     const rubric = loadRubric(review.request.rubric, paths.rubric_paths, paths.rubric_packs);
     const snap = round.snapshot;
@@ -1245,6 +1248,32 @@ export class Engine {
     }
   }
 
+  /** Which reviewers may get this review's work under one read of the config, and how they run. */
+  private dispatchRules(
+    review: Review,
+    rubricMeta: Record<string, unknown>,
+    current: Config | Error,
+  ): { dispatchError: (name: string) => string | null; adapterFor: (name: string) => Config["adapters"][string] | undefined } {
+    try {
+      if (current instanceof Error) throw new Error(`Could not re-read the config, so nothing was sent: ${current.message}`);
+      const meta = { ...review.rubric_meta, confidential: review.rubric_meta.confidential === true || rubricMeta.confidential === true };
+      const allowed = this.allowedReviewers(review.request.rubric, meta, current);
+      return {
+        adapterFor: (name) => current.adapters[name],
+        dispatchError: (name) => {
+          if (!current.adapters[name]) return "no longer configured; nothing was sent";
+          if (allowed && !allowed.includes(name)) return `no longer approved for ${review.request.rubric}; nothing was sent`;
+          // Decisions carried from a followed review: their rubrics' approvals, from the same read.
+          const carried = this.unapprovedFor(carriedSources(review), [name], current);
+          return carried ? `${carried}; nothing was sent` : null;
+        },
+      };
+    } catch (err) {
+      const message = (err as Error).message;
+      return { adapterFor: () => undefined, dispatchError: () => message };
+    }
+  }
+
   private async finishRound(
     id: string,
     n: number,
@@ -1262,24 +1291,7 @@ export class Engine {
     // are on disk right now, from the same read (a reviewer repointed to another provider runs as
     // configured now, not as configured when this server started), and the rubric the prompt was
     // built from: confidential if it was when submitted or is now.
-    let dispatchError: (name: string) => string | null;
-    let adapterFor: (name: string) => Config["adapters"][string] | undefined = () => undefined;
-    try {
-      if (current instanceof Error) throw new Error(`Could not re-read the config, so nothing was sent: ${current.message}`);
-      const meta = { ...review.rubric_meta, confidential: review.rubric_meta.confidential === true || rubricMeta.confidential === true };
-      const allowed = this.allowedReviewers(review.request.rubric, meta, current);
-      adapterFor = (name) => current.adapters[name];
-      dispatchError = (name) => {
-        if (!current.adapters[name]) return "no longer configured; nothing was sent";
-        if (allowed && !allowed.includes(name)) return `no longer approved for ${review.request.rubric}; nothing was sent`;
-        // Decisions carried from a followed review: their rubrics' approvals, from the same read.
-        const carried = this.unapprovedFor(carriedSources(review), [name], current);
-        return carried ? `${carried}; nothing was sent` : null;
-      };
-    } catch (err) {
-      const message = (err as Error).message;
-      dispatchError = () => message;
-    }
+    const { dispatchError, adapterFor } = this.dispatchRules(review, rubricMeta, current);
     // Pull reviewers are not started: they wait until someone claims the work (review_claim).
     for (const run of round.reviewers.filter((r) => r.adapter === "pull")) {
       const refused = dispatchError(run.name);
@@ -1296,7 +1308,9 @@ export class Engine {
           try {
             const refused = dispatchError(run.name);
             if (refused) throw new Error(refused);
-            const res = await runAdapter(adapterFor(run.name)!, {
+            const cfg = adapterFor(run.name)!;
+            const deadline = Date.now() + cfg.timeout_seconds * 1000;
+            const job: ReviewJob = {
               reviewerName: run.name,
               prompt,
               earlier,
@@ -1313,7 +1327,9 @@ export class Engine {
               model: run.model_requested,
               effort: run.effort_requested,
               signal,
-            });
+            };
+            let res = await runAdapter(cfg, job);
+            if (asksWithoutFindings(res.output)) res = await this.askAgain(review, rubricMeta, job, res.output, deadline);
             writeFileSync(path.join(roundDir, `${run.name}.json`), JSON.stringify(res.output, null, 2));
             // Record what actually ran when the CLI reports it (SPEC 8a).
             if (res.reportedModel) Object.assign(run, { model: res.reportedModel, model_reported: true });
@@ -1332,6 +1348,41 @@ export class Engine {
         }),
     );
     if (this.claimFinalize(id, n)) await this.finalize(id, n, signal);
+  }
+
+  /**
+   * A reviewer asked for changes but named none (seen once: a valid answer whose summary was random
+   * words). It is asked once more, within its own time limit, so the round never runs longer than
+   * other processes allow for it; what it may be sent is checked again first. Throws, so the reviewer
+   * counts as failed, if that gives no usable answer either.
+   */
+  private async askAgain(review: Review, rubricMeta: Record<string, unknown>, job: ReviewJob, first: ReviewerOutput, deadline: number): Promise<AdapterResult> {
+    const name = job.reviewerName;
+    const problem = "asked for changes without naming any";
+    writeFileSync(path.join(internalDir(job.outDir), `${name}.unusable.json`), JSON.stringify(first, null, 2));
+    this.store.update(review.id, (r) => {
+      r.history.push({ at: now(), event: "unusable_answer", detail: `${name} ${problem}` });
+    });
+    // Saving can wait for the lock, so what follows is read after it: nothing may come between these
+    // checks and sending the work again.
+    if (job.signal?.aborted) throw new Error("canceled");
+    const current = this.configOrError();
+    const meta = current instanceof Error ? {} : this.metaNow(review, current);
+    // The prompt is the same one: confidential if the rubric it was built from was, whatever is saved now.
+    const { dispatchError, adapterFor } = this.dispatchRules(review, { ...meta, confidential: meta.confidential === true || rubricMeta.confidential === true }, current);
+    const refused = dispatchError(name);
+    if (refused) throw new Error(`${problem}, and was not asked again: ${refused.replaceAll(/[;,]( so)? nothing was sent/g, "")}`);
+    const cfg = adapterFor(name)!;
+    const left = Math.floor((deadline - Date.now()) / 1000);
+    if (left < 5) throw new Error(`${problem}, and its time (timeout_seconds) was used up, so it was not asked again`);
+    let second: AdapterResult;
+    try {
+      second = await runAdapter({ ...cfg, timeout_seconds: Math.min(left, cfg.timeout_seconds) }, job);
+    } catch (err) {
+      throw new Error(`${problem}; asked once more, it failed: ${(err as Error).message}`);
+    }
+    if (asksWithoutFindings(second.output)) throw new Error(`${problem}, also when asked once more`);
+    return second;
   }
 
   /** When a pull reviewer must answer by. */
@@ -1600,6 +1651,9 @@ export class Engine {
         throw new Error(`The answer does not match the reviewer output schema: ${parsed.error.issues.slice(0, 5).map((i) => `${i.path.join(".")} ${i.message}`).join("; ")}`);
       }
       output = parsed.data;
+      if (asksWithoutFindings(output)) {
+        throw new Error(NAME_A_FINDING);
+      }
     }
     this.get(id); // records a missed deadline first, so a late answer is refused below
     let n = 0;

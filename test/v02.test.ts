@@ -284,6 +284,22 @@ test("web inbox: login, list, a person reviews as a pull reviewer, then signs of
   const claimToken = claimPage.match(/name="claim_token" value="([0-9a-f]+)"/)![1];
   const answer = new URLSearchParams({ claim_token: claimToken, verdict: "approve", summary: "Looks right.", decline: "" });
   for (const [k, v] of Object.entries({ f_claim: "", f_impact: "medium", f_likelihood: "likely", f_failure: "", f_evidence: "", f_section: "", f_quote: "", f_fix: "", f_challenge: "no" })) answer.append(k, v);
+  // Changes asked for (the form's default) without a finding: the form comes back as it was sent, token included.
+  const unnamed = new URLSearchParams(answer);
+  unnamed.set("verdict", "changes_requested");
+  unnamed.set("summary", 'The price <b>looks</b> "off".');
+  unnamed.set("f_evidence", "Page 2.");
+  const back = await post(`inbox/claim/${review.id}/person/post`, unnamed);
+  const backPage = await back.text();
+  assert.equal(back.status, 400);
+  assert.match(backPage, /Add at least one finding, or answer approve or comment/);
+  assert.ok(backPage.includes(`name="claim_token" value="${claimToken}"`));
+  assert.ok(backPage.includes("The price &lt;b&gt;looks&lt;/b&gt; &quot;off&quot;.") && backPage.includes("Page 2."));
+  for (let i = 0; i < 500; i++) unnamed.append("f_claim", "");
+  const many = await (await post(`inbox/claim/${review.id}/person/post`, unnamed)).text();
+  assert.equal(many.split('<fieldset class="finding">').length - 1, 51); // 50 rows and the template
+  assert.equal(engine.get(review.id).state, "in_review");
+
   const sent = await post(`inbox/claim/${review.id}/person/post`, answer);
   assert.equal(sent.status, 303);
   assert.equal(engine.get(review.id).state, "awaiting_signoff");

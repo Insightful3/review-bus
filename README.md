@@ -275,6 +275,8 @@ The model and effort that actually ran are recorded on every finding as `reviewe
 
 ### Several reviewers
 
+A review is never approved while one of its reviewers failed: resubmit to run its reviewers again. A reviewer that asks for changes without naming any is asked once more, and counts as failed if it does so again.
+
 With more than one reviewer, the same problem usually comes back from each of them in different words. review-bus merges these: the highest-risk version is kept, `agreement` counts how many reviewers raised it, and `also_raised_by` lists the others' versions. Set `merge_with` to let a cheap model do the grouping (in a test on a real proposal, Claude Haiku grouped all five shared findings correctly in 5 seconds for a fraction of a cent). Without it, only near-identical findings are merged, because word-based matching cannot tell "the launch date is unconditional" and "the go-live date is stated as fixed" are the same problem without also merging unrelated findings. The merge model sees the findings and their quotes, so for a rubric with `allowed_reviewers` it is only used if it is on that list.
 
 ### Antigravity as a reviewer

@@ -65,6 +65,15 @@ process.stdin.on("end", () => {
   if (!["<document>", "<diff>", "## Rendered pages", "<review>"].some((m) => prompt.includes(m))) fail("prompt has no document, diff, pages or review text");
   const images = args.filter((a) => a.startsWith("--image=")).map((a) => a.slice(8));
   for (const img of images) if (!existsSync(img)) fail(`image not found: ${img}`);
+  // --fake-empty-then-silent: the first answer asks for changes and names none, the second run writes no answer.
+  if (args.includes("--fake-empty-then-silent")) {
+    const ran = `${process.cwd()}/codex-ran-once`;
+    if (!existsSync(ran)) {
+      writeFileSync(ran, "");
+      writeFileSync(outFile, JSON.stringify({ verdict: "changes_requested", summary: "lantern oblique marmalade", findings: [] }));
+    }
+    return;
+  }
   writeFileSync(
     outFile,
     JSON.stringify({
