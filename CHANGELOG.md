@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.1 (2026-12-24)
 
 - **Fixed: with `hidden_paths` set, every review with a built-in rubric was refused where Node comes from nvm.** nvm installs itself as a shallow clone, and a globally installed review-bus lies inside it, so review-bus could not tell whether an entry applied to its own built-in rubrics. A shallow clone around those no longer stops a review. For everything else in such a clone nothing changes.
 - `rb --version` shows the installed version.
