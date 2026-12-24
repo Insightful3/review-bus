@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: with `hidden_paths` set, every review with a built-in rubric was refused where Node comes from nvm.** nvm installs itself as a shallow clone, and a globally installed review-bus lies inside it, so review-bus could not tell whether an entry applied to its own built-in rubrics. A shallow clone around those no longer stops a review. For everything else in such a clone nothing changes.
+- `rb --version` shows the installed version.
+- README: a bare clone cannot be the `folder` of a `hidden_paths` entry; use `first_commits`.
+
 ## 0.8.0 (2026-12-23)
 
 - **Keep files from reviewers.** A git review gives reviewers a copy of the whole project. `hidden_paths` in the config lists folders and files, per repository, that no reviewer ever gets: not in the project copy, the patch, the prompt, lock file summaries or submodules, also after a move, in another clone or with a changed remote. Hidden documents, related documents and rubrics are refused, also through links. Reviewers are told how many changed files are missing, the result names the paths, and the merge gate always sends such a change to a person. Where it is unclear whether an entry applies, nothing is sent.

@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { HiddenRule } from "./config.js";
+import { PACKAGE_ROOT, type HiddenRule } from "./config.js";
 import { EMPTY_TREE, gitBuf, RAW, repoIdentity, runGit } from "./git.js";
 import type { Snapshot } from "./types.js";
 
@@ -56,10 +56,13 @@ function remotesOf(root: string): Set<string> {
   return new Set(urls.map((u) => repoIdentity(u).toLowerCase()).filter(Boolean));
 }
 
+/** Whether a clone's history is rewritten for this clone only. */
+const hasGrafts = (root: string) => existsSync(line(gitBuf(root, ["rev-parse", "--path-format=absolute", "--git-path", "info/grafts"])));
+
 /** The first commits of every history in a clone; null when it cannot tell (a shallow clone, or grafts that rewrite its history). */
 function firstCommits(root: string, revs: string[] = []): Set<string> | null {
   if (line(gitBuf(root, ["rev-parse", "--is-shallow-repository"])) === "true") return null;
-  if (existsSync(line(gitBuf(root, ["rev-parse", "--path-format=absolute", "--git-path", "info/grafts"])))) return null;
+  if (hasGrafts(root)) return null;
   return new Set(line(gitBuf(root, ["rev-list", "--max-parents=0", "--all", ...headOf(root), ...revs])).split("\n").filter(Boolean));
 }
 
@@ -188,9 +191,10 @@ const unusable = (problem: string) => new Error(`hidden_paths in the config: ${p
  * The entries that are about the repository at root. An entry is, when any of its marks fits: the
  * folder (or a worktree of the same clone), a remote, a first commit of its history, or the same
  * hidden files in the same places, so a changed remote, another clone or a rewritten history
- * changes nothing. Throws when that cannot be told: then nothing may be sent.
+ * changes nothing. Throws when that cannot be told: then nothing may be sent. With builtIn (see
+ * isBuiltIn) a shallow clone that no mark fits counts as one no entry is about; grafts still throw.
  */
-function entriesAbout(root: string, rules: HiddenRule[], revs: string[] = []): HiddenRule[] {
+function entriesAbout(root: string, rules: HiddenRule[], revs: string[] = [], builtIn = false): HiddenRule[] {
   const top = realpathSync(root);
   const common = commonDir(root);
   const remotes = remotesOf(root);
@@ -205,12 +209,22 @@ function entriesAbout(root: string, rules: HiddenRule[], revs: string[] = []): H
     // Without first commits only the remote would tell repositories apart, and anyone can change that.
     if (!known.size) throw unusable(problem || `folder ${rule.folder} has no commits`);
     own = own === undefined ? firstCommits(root, revs) : own;
+    if (!own && builtIn && !hasGrafts(root)) return false;
     if (!own) throw new Error(`${root} is a shallow clone (or has info/grafts), so it cannot be told whether hidden_paths in the config apply to it. Fetch its full history (git fetch --unshallow). Nothing was sent.`);
     return meets(own, known);
   });
 }
 const pathsOf = (entries: HiddenRule[]) => [...new Set(entries.flatMap((r) => r.paths))].sort();
-const ownPaths = (root: string, rules: HiddenRule[], revs: string[] = []) => pathsOf(entriesAbout(root, rules, revs));
+const ownPaths = (root: string, rules: HiddenRule[], builtIn = false) => pathsOf(entriesAbout(root, rules, [], builtIn));
+
+/**
+ * Whether a place (see places) is a file right in the rubrics folder that ships with review-bus, not in
+ * a folder below it (somebody's own rubric pack). Those texts are
+ * public, and a tool like nvm keeps installed packages inside its own shallow clone: a repository
+ * around them that cannot be told apart is no reason to stop. One that an entry is known to be about is.
+ * Only links above the package are followed: a rubrics folder that is itself a link leads to other files.
+ */
+const isBuiltIn = (place: string) => [PACKAGE_ROOT, realpathSync.native(PACKAGE_ROOT)].some((dir) => path.dirname(place) === path.join(dir, "rubrics"));
 
 /** The repository a folder or file lies in and its path there; null outside any. A place that is gone counts by its nearest folder. */
 function repositoryOf(place: string): { top: string; rel: string } | null {
@@ -296,9 +310,13 @@ function places(file: string): string[] {
 export function isHiddenFile(file: string, rules: HiddenRule[]): boolean {
   if (!rules.length) return false;
   const seen = new Map<string, string[]>();
-  for (const { top, rel } of places(file).flatMap(repositoriesAround)) {
-    if (!seen.has(top)) seen.set(top, ownPaths(top, rules));
-    if (isUnder(rel, seen.get(top)!)) return true;
+  for (const place of places(file)) {
+    const builtIn = isBuiltIn(place);
+    for (const { top, rel } of repositoriesAround(place)) {
+      const key = `${builtIn} ${top}`;
+      if (!seen.has(key)) seen.set(key, ownPaths(top, rules, builtIn));
+      if (isUnder(rel, seen.get(key)!)) return true;
+    }
   }
   return false;
 }
@@ -314,9 +332,10 @@ function hasHiddenContent(file: string, from: string, rules: HiddenRule[]): bool
     if (problem && !rule.first_commits.length) throw unusable(problem);
     return { folder, paths: rule.paths };
   });
+  const place = places(from).at(-1)!;
   return (
     folders.some(({ folder, paths }) => folder !== null && among(folder, paths)) ||
-    repositoriesAround(places(from).at(-1)!).some(({ top }) => among(top, ownPaths(top, rules)))
+    repositoriesAround(place).some(({ top }) => among(top, ownPaths(top, rules, isBuiltIn(place))))
   );
 }
 

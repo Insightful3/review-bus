@@ -2,11 +2,11 @@
 // repository was cloned, moved or renamed. Made-up project and names only; "ZEPHYR" marks what must stay out.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { loadConfig } from "../src/config.js";
 import { hiddenReport } from "../src/git.js";
 import { filterProject } from "../src/hidden.js";
@@ -804,5 +804,59 @@ describe("hidden_paths", { concurrency: 3 }, () => {
     assert.match(shown, /1 changed file\(s\) were kept from all reviewers/);
     assert.doesNotMatch(shown, /docs\/internal|legal|bluefin/i);
     assert.match(renderSummary(r), /docs\/internal, legal\/bluefin\. Matches no file: legal\/bluefin/);
+  });
+
+  test("review-bus installed inside a shallow clone (as with nvm): its own rubrics do not stop reviews, anything else there still does", async () => {
+    const repo = project("nvm-shop");
+    put(repo, { "docs/internal/rubric.md": "ZEPHYR rubric\n", "src/app.js": "export const x = 2;\n" });
+    const upstream = project("nvm-upstream");
+    sh(upstream, "remote", "set-url", "origin", "https://git.example/tools/nvm.git");
+    put(upstream, { "nvm.sh": "# 2\n" });
+    commit(upstream);
+    sh(tmp, "clone", "-q", "--depth", "1", `file://${upstream}`, "nvm");
+    const pkg = path.join(tmp, "nvm/versions/node/lib/node_modules/review-bus");
+    mkdirSync(pkg, { recursive: true });
+    for (const part of ["dist/src", "rubrics", "package.json"]) cpSync(path.join(ROOT, part), path.join(pkg, part), { recursive: true });
+    symlinkSync(path.join(ROOT, "node_modules"), path.join(pkg, "node_modules"));
+    const config = writeConfig("nvm", [{ folder: repo, paths: ["docs/internal"] }]);
+    const rb = (...args: string[]) => spawnSync(process.execPath, [path.join(pkg, "dist/src/cli.js"), ...args, "--rubric", "code", "--intent", "x", "--reviewer", "fake"], { env: { ...env, REVIEW_BUS_CONFIG: config }, encoding: "utf8", timeout: 60000 });
+    const done = rb("submit", "--git", repo);
+    const id = done.stderr.match(/rv_[0-9a-z]{26}/)?.[0];
+    assert.ok(id, done.stderr);
+    const e = new Engine(loadConfig(config));
+    assertKept(e, e.store.load(id));
+    // Any other file in that clone could still be a hidden one.
+    const stopped = /nvm is a shallow clone .*so it cannot be told whether hidden_paths/;
+    assert.match(rb("submit", path.join(tmp, "nvm/nvm.sh")).stderr, stopped);
+    const { refuseHiddenFiles } = (await import(pathToFileURL(path.join(pkg, "dist/src/hidden.js")).href)) as typeof import("../src/hidden.js");
+    const rules = loadConfig(config).hidden_paths;
+    const own = path.join(pkg, "rubrics/code.md");
+    assert.throws(() => refuseHiddenFiles([path.join(pkg, "package.json")], rules), stopped);
+    // pnpm installs files as hard links; those are compared by content too.
+    linkSync(own, path.join(tmp, "nvm-store.md"));
+    refuseHiddenFiles([own], rules);
+    // Somebody's own pack below the built-in rubrics is not one of them.
+    put(pkg, { "rubrics/acme/contract.md": "A pack of one's own.\n" });
+    assert.throws(() => refuseHiddenFiles([path.join(pkg, "rubrics/acme/contract.md")], rules), stopped);
+    // A link among the built-in rubrics counts by where it leads.
+    symlinkSync(path.join(repo, "docs/internal/rubric.md"), path.join(pkg, "rubrics/linked.md"));
+    assert.throws(() => refuseHiddenFiles([path.join(pkg, "rubrics/linked.md")], rules), /lies under a path that hidden_paths/);
+    symlinkSync(path.join(tmp, "nvm/nvm.sh"), path.join(pkg, "rubrics/elsewhere.md"));
+    assert.throws(() => refuseHiddenFiles([path.join(pkg, "rubrics/elsewhere.md")], rules), stopped);
+    // An entry that is known to be about the repository around the package counts as before.
+    const about = [{ ...rules[0], folder: path.join(tmp, "nvm"), paths: ["versions"], first_commits: ["0".repeat(40)] }];
+    assert.throws(() => refuseHiddenFiles([own], about), /lies under a path that hidden_paths/);
+    // Grafts are not what a tool's installer leaves behind: someone rewrote that history.
+    const grafts = path.join(tmp, "nvm/.git/info/grafts");
+    mkdirSync(path.dirname(grafts), { recursive: true });
+    writeFileSync(grafts, `${sh(path.join(tmp, "nvm"), "rev-parse", "HEAD").trim()}\n`);
+    assert.throws(() => refuseHiddenFiles([own], rules), stopped);
+    rmSync(grafts);
+    refuseHiddenFiles([own], rules);
+    // A rubrics folder that is a link leads to files that do not ship with review-bus.
+    const moved = path.join(tmp, "nvm/papers");
+    renameSync(path.join(pkg, "rubrics"), moved);
+    symlinkSync(moved, path.join(pkg, "rubrics"));
+    for (const file of [path.join(moved, "code.md"), own]) assert.throws(() => refuseHiddenFiles([file], rules), stopped, file);
   });
 });

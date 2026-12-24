@@ -51,6 +51,8 @@ test("help and bad input", () => {
   const noRubric = rb("submit", FIXTURE, "--intent", "x");
   assert.deepEqual([noRubric.code, noRubric.err.trim()], [1, "rb: submit needs --rubric"]);
   assert.equal(rb("bogus").code, 1);
+  const { version } = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8")) as { version: string };
+  for (const flag of ["--version", "-v"]) assert.deepEqual(rb(flag), { code: 0, out: `${version}\n`, err: "" });
   assert.match(rb("status", "rv_nope").err, /Invalid review id/);
 });
 

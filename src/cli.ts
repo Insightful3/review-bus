@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { INLINE_MAX_CHARS } from "./inline.js";
 import { checkAgyReviewers } from "./agy-check.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, VERSION } from "./config.js";
 import { Engine, isActive, onlyPullLeft } from "./engine.js";
 import type { GitSpec } from "./git.js";
 import type { Stage } from "./policy.js";
@@ -42,6 +42,7 @@ Usage:
   rb rubric-check <folder>
   rb check-agy                         (can an Antigravity reviewer read outside its review folder? one model call per agy reviewer)
   rb serve [--port 7777] [--host 127.0.0.1]
+  rb --version
 
 Submit options:
   --reviewer <name[:model[:effort]]>   repeatable; default: default_reviewers from config
@@ -171,6 +172,10 @@ async function main() {
   if (cmd === "gate" || cmd === "check-agy") failCode = 2;
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
     console.log(USAGE);
+    return;
+  }
+  if (cmd === "--version" || cmd === "-v") {
+    console.log(VERSION);
     return;
   }
   const { values: v, positionals: pos } = parseArgs({

@@ -8,6 +8,8 @@ import { readPack, type RubricPack } from "./rubrics.js";
 import { checkEffort, DEFAULT_VENDOR, Effort, Vendor } from "./settings.js";
 
 export const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+/** The version from package.json. */
+export const VERSION: string = JSON.parse(readFileSync(path.join(PACKAGE_ROOT, "package.json"), "utf8")).version;
 
 const AdapterConfigIn = z.object({
   type: z.enum(["command", "codex", "codex-review", "claude", "agy", "pull"]),

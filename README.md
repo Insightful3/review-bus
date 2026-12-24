@@ -127,11 +127,11 @@ For a git change, reviewers get a copy of the whole project, not only the change
 ]
 ```
 
-- `folder` is a clone of the repository on this machine. The entry also counts for its worktrees, for every other clone with the same history or one of the same remotes, after someone changes the remote, and for a copy with a new history that still has at least half of the hidden files in their places. Without a clone here, give `first_commits` (from `git rev-list --max-parents=0 HEAD`), and optionally `remote`.
+- `folder` is a clone of the repository on this machine. The entry also counts for its worktrees, for every other clone with the same history or one of the same remotes, after someone changes the remote, and for a copy with a new history that still has at least half of the hidden files in their places. Without a clone here, give `first_commits` (from `git rev-list --max-parents=0 HEAD`), and optionally `remote`; do the same if you only have a bare clone (one without working files), which cannot be a `folder`.
 - `paths` are folders or files from the repository's top folder, without wildcards. Upper and lower case make no difference.
 - They are left out of everything a reviewer gets: the project copy, the patch, the prompt, the lock file summaries and the submodules. So is a file moved from or to such a path, any file with exactly the content a hidden one has now (in this clone or in `folder`) or had in an earlier commit (submodules and other repositories checked out under the path included), and `.gitmodules` when it names a hidden path. Submitting a hidden file as a document, a related document or a rubric is refused, also through a link, and so is an exact copy of one as a document.
 - Reviewers are told how many changed files are missing, not which. You see the paths in the result (the saved report and the inbox show only the number), and the merge gate always sends such a change to a person.
-- Where review-bus cannot tell whether an entry applies (a shallow clone, one with `info/grafts`, a `folder` that is gone and no `first_commits`), it sends nothing and says why.
+- Where review-bus cannot tell whether an entry applies (a shallow clone, one with `info/grafts`, a `folder` that is gone and no `first_commits`), it sends nothing and says why. One exception: the rubrics that ship with review-bus may lie inside a shallow clone that no entry fits, as they do when Node comes from nvm.
 
 `rb hidden <folder>` shows what is kept from reviewers in a repository, and paths that match no file. The list is only read from your config, never from the repository or the agent that submits, and it is read again before each round. Files that git ignores are never part of a git review and need no entry.
 
@@ -383,7 +383,7 @@ rb gate --history
 
 `rb post` asks for the claim token without showing it (scripts: `REVIEW_BUS_CLAIM_TOKEN`, or `--token-stdin`); it never takes the token as an argument, where it would land in shell history.
 
-More commands: `rb rubrics` lists every rubric you can name; `rb rubric-check <file or folder>` checks rubrics before you use them; `rb gate` answers whether a reviewed pull request could merge without a person (see Merge gate); `rb hidden <folder>` shows which files `hidden_paths` keeps from reviewers; `rb check-agy` tests the lock around an Antigravity reviewer; `rb pending`, `rb claim`, `rb post` and `rb release` are for pull reviewers; `rb serve` starts the HTTP server and inbox.
+More commands: `rb --version` shows the installed version; `rb rubrics` lists every rubric you can name; `rb rubric-check <file or folder>` checks rubrics before you use them; `rb gate` answers whether a reviewed pull request could merge without a person (see Merge gate); `rb hidden <folder>` shows which files `hidden_paths` keeps from reviewers; `rb check-agy` tests the lock around an Antigravity reviewer; `rb pending`, `rb claim`, `rb post` and `rb release` are for pull reviewers; `rb serve` starts the HTTP server and inbox.
 
 `submit` and `respond --resubmit` wait for the reviewers and print the report (or stop once only pull reviewers are left); Ctrl-C cancels the review. Exit codes: 0 approved or awaiting sign-off, 2 changes requested, escalated or failed, 1 error. A person is the author, so no reviewer is skipped for being the same vendor. Run `rb --help` for all options.
 
