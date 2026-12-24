@@ -838,11 +838,15 @@ describe("hidden_paths", { concurrency: 3 }, () => {
     // Somebody's own pack below the built-in rubrics is not one of them.
     put(pkg, { "rubrics/acme/contract.md": "A pack of one's own.\n" });
     assert.throws(() => refuseHiddenFiles([path.join(pkg, "rubrics/acme/contract.md")], rules), stopped);
-    // A link among the built-in rubrics counts by where it leads.
+    // A link among the built-in rubrics is not one of them either.
     symlinkSync(path.join(repo, "docs/internal/rubric.md"), path.join(pkg, "rubrics/linked.md"));
-    assert.throws(() => refuseHiddenFiles([path.join(pkg, "rubrics/linked.md")], rules), /lies under a path that hidden_paths/);
+    assert.throws(() => refuseHiddenFiles([path.join(pkg, "rubrics/linked.md")], rules), stopped);
     symlinkSync(path.join(tmp, "nvm/nvm.sh"), path.join(pkg, "rubrics/elsewhere.md"));
     assert.throws(() => refuseHiddenFiles([path.join(pkg, "rubrics/elsewhere.md")], rules), stopped);
+    // Also one that leads out of every repository: the link itself lies in the clone.
+    put(tmp, { "nvm-pack/contract.md": "A pack of one's own.\n" });
+    symlinkSync(path.join(tmp, "nvm-pack"), path.join(pkg, "rubrics/pack"));
+    assert.throws(() => refuseHiddenFiles([path.join(pkg, "rubrics/pack/contract.md")], rules), stopped);
     // An entry that is known to be about the repository around the package counts as before.
     const about = [{ ...rules[0], folder: path.join(tmp, "nvm"), paths: ["versions"], first_commits: ["0".repeat(40)] }];
     assert.throws(() => refuseHiddenFiles([own], about), /lies under a path that hidden_paths/);

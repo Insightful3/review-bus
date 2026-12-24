@@ -222,9 +222,11 @@ const ownPaths = (root: string, rules: HiddenRule[], builtIn = false) => pathsOf
  * a folder below it (somebody's own rubric pack). Those texts are
  * public, and a tool like nvm keeps installed packages inside its own shallow clone: a repository
  * around them that cannot be told apart is no reason to stop. One that an entry is known to be about is.
- * Only links above the package are followed: a rubrics folder that is itself a link leads to other files.
+ * Only links above the package are followed: a rubrics folder that is itself a link leads to other files,
+ * and a link in it is not a file that ships.
  */
-const isBuiltIn = (place: string) => [PACKAGE_ROOT, realpathSync.native(PACKAGE_ROOT)].some((dir) => path.dirname(place) === path.join(dir, "rubrics"));
+const isBuiltIn = (place: string) =>
+  Boolean(lstatSync(place, { throwIfNoEntry: false })?.isFile()) && [PACKAGE_ROOT, realpathSync.native(PACKAGE_ROOT)].some((dir) => path.dirname(place) === path.join(dir, "rubrics"));
 
 /** The repository a folder or file lies in and its path there; null outside any. A place that is gone counts by its nearest folder. */
 function repositoryOf(place: string): { top: string; rel: string } | null {
