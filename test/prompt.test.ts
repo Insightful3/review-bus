@@ -151,11 +151,11 @@ test("supersession follows a chain: an acceptance of a repeat of a repeat supers
   assert.deepEqual([targets.has("r1.f1"), targets.has("r2.f1"), targets.has("r3.f1")], [false, false, false]);
 });
 
-test("v0.6 step 0: a decision keeps whether its finding blocked or was over the limit", () => {
+test("v0.6 step 0: a decision always says whether its finding blocked or was over the limit, also when it was neither", () => {
   const r1 = round(1, [finding(1, 1, "deferred"), finding(1, 2, "rejected", { blocking: false, over_limit: true }), finding(1, 3, "rejected", { blocking: false })]);
   const items = historyFor([r1, round(2, [])], 3).items;
   const byRef = new Map(items.map((d) => [d.ref, d]));
-  assert.deepEqual([byRef.get("r1.f1")?.blocking, byRef.get("r1.f1")?.over_limit], [true, undefined]);
-  assert.deepEqual([byRef.get("r1.f2")?.blocking, byRef.get("r1.f2")?.over_limit], [undefined, true]);
-  assert.deepEqual([byRef.get("r1.f3")?.blocking, byRef.get("r1.f3")?.over_limit], [undefined, undefined]);
+  assert.deepEqual([byRef.get("r1.f1")?.blocking, byRef.get("r1.f1")?.over_limit], [true, false]);
+  assert.deepEqual([byRef.get("r1.f2")?.blocking, byRef.get("r1.f2")?.over_limit], [false, true]);
+  assert.deepEqual([byRef.get("r1.f3")?.blocking, byRef.get("r1.f3")?.over_limit], [false, false]);
 });

@@ -27,8 +27,9 @@ export function toDecision(f: Finding, status: Decision["status"], reason: strin
     status,
     reason: cut(reason, HISTORY_LIMITS.reason),
     ...((f.response?.supersedes ?? f.repeat?.of) ? { supersedes: f.response?.supersedes ?? f.repeat!.of } : {}),
-    ...(f.blocking ? { blocking: true } : {}),
-    ...(f.over_limit ? { over_limit: true } : {}),
+    // Written also when false: to the merge gate a decision without either is one it knows nothing about.
+    blocking: f.blocking === true,
+    over_limit: f.over_limit === true,
   };
 }
 

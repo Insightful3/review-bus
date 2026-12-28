@@ -71,7 +71,10 @@ export interface Decision {
   confidential?: boolean;
   /** The earlier decision this one was marked as repeating: a newer acceptance supersedes it. */
   supersedes?: string;
-  /** The finding blocked, or would have blocked but was over the round's limit (v0.6 step 0: the gate checks carried blockers). */
+  /**
+   * The finding blocked, or would have blocked but was over the round's limit (v0.6 step 0: the gate checks carried blockers).
+   * Both missing: from before 0.6, or neither was true and the version was 0.6 to 0.8.1 (see openBlockers).
+   */
   blocking?: boolean;
   over_limit?: boolean;
 }

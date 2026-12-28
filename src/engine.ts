@@ -300,6 +300,8 @@ export function gateReadable(r: Review, id: string): boolean {
     }
     for (const f of rd.findings) {
       if (!isObj(f) || !filled(f.finding_id) || typeof f.blocking !== "boolean") return false;
+      // Written only when true: missing is "no", anything but true or false is damage.
+      if (f.over_limit !== undefined && typeof f.over_limit !== "boolean") return false;
       if (f.response !== null && f.response !== undefined && (!isObj(f.response) || !["accepted", "rejected", "deferred"].includes(f.response.status as string))) return false;
     }
     for (const run of rd.reviewers) if (!isObj(run) || !filled(run.status) || !filled(run.vendor) || !filled(run.adapter)) return false;

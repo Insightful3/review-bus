@@ -175,12 +175,19 @@ export function openBlockers(
       else if (!st && (f.over_limit || i === r.rounds.length - 1)) out.push(`${r.id}/${f.finding_id} is open`);
     }
   }
-  // Decisions carried by follows: blocking or over the limit, or from before 0.6 (unknown), and not settled by a person.
+  // Decisions carried by follows: blocking or over the limit, or unknown, and not settled by a person.
   for (const d of r.request.inherited ?? []) {
     if (d.status !== "deferred" && d.status !== "rejected") continue;
     // Settled by a person in the review it came from.
-    if (ctx?.byId.get(d.ref.split("/")[0])?.signoff) continue;
-    if (d.blocking || d.over_limit || (d.blocking === undefined && d.over_limit === undefined)) out.push(`${d.ref} (carried) was ${d.status}`);
+    const [source, finding] = d.ref.split("/");
+    const origin = ctx?.byId.get(source);
+    if (origin?.signoff) continue;
+    // Before 0.6 a decision did not say what the finding was, and up to 0.8.1 it said nothing when it
+    // was neither: then the finding itself tells. One that cannot be found counts as blocking.
+    // Only two flags that are both plainly false clear it on their own (a damaged one may be missing).
+    const clear = d.blocking === false && d.over_limit === false;
+    const known = clear || d.blocking || d.over_limit ? d : origin?.rounds.flatMap((rd) => rd.findings).find((f) => f.finding_id === finding);
+    if (!known || known.blocking || known.over_limit) out.push(`${d.ref} (carried) was ${d.status}`);
   }
   return out;
 }

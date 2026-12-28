@@ -11,7 +11,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { approvedClean, closedAt, decide, globMatch, history, openBlockers, openHighAdvisories, prReviews, readOutcomes, stateAt, type GateFacts } from "../src/gate.js";
 import { countLines, pullRequestRange, repoIdentity } from "../src/git.js";
-import { gateReadable } from "../src/engine.js";
+import { decisionsOf, gateReadable } from "../src/engine.js";
 import type { Review } from "../src/types.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -140,6 +140,44 @@ test("blockers: over-limit stays open across rounds; an accepted fix needs a com
   assert.deepEqual(openBlockers(fake("rv_d", { rounds: [rnd(1, [overLimit])], signoff: { by: "p", note: "", at: "", from_state: "escalated" } })), []);
   // A carried decision from before 0.6 (no flags) counts as blocking.
   assert.match(openBlockers(fake("rv_e", { request: { rubric: "code", inherited: [{ ref: "rv_old/r1.f1", status: "deferred" }] } as never })).join(), /rv_old\/r1\.f1 \(carried\) was deferred/);
+});
+
+test("carried decisions: only what blocked, or was over the limit, still stops; the same after two follows", () => {
+  const point = (id: string, over: object) => ({ finding_id: id, claim: "The export button's label is cut off on narrow screens", impact: "medium", likelihood: "possible", location: { path: "app.css", line_start: 1 }, blocking: false, response: { status: "rejected", note: "fine" }, ...over });
+  const first = fake("rv_first", {
+    rounds: [rnd(1, [point("r1.f1", {}), point("r1.f2", { response: { status: "deferred", note: "later" } }), point("r1.f3", { blocking: true }), point("r1.f4", { over_limit: true, response: { status: "deferred", note: "" } })])],
+  });
+  const following = (id: string, r: Review, rounds: Review["rounds"] = []) => fake(id, { rounds, request: { rubric: "code", follows: r.id, inherited: decisionsOf(r).items } as never });
+  const second = following("rv_second", first, [rnd(1, [point("r1.f1", {})])]);
+  const third = following("rv_third", second);
+  const stops = ["rv_first/r1.f3 (carried) was rejected", "rv_first/r1.f4 (carried) was deferred"];
+  assert.equal(third.request.inherited?.length, 5);
+  for (const r of [second, third]) assert.deepEqual(openBlockers(r), stops, r.id);
+
+  // Versions 0.6 to 0.8.1 left the flags out when both were false: the finding itself says what it was.
+  const old = JSON.parse(JSON.stringify(third)) as Review;
+  for (const d of old.request.inherited!) {
+    if (!d.blocking) delete d.blocking;
+    if (!d.over_limit) delete d.over_limit;
+  }
+  const ctx = (...known: Review[]) => ({ repo: REMOTE, commits: new Set<string>(), byId: new Map(known.map((r) => [r.id, r])) });
+  assert.deepEqual(openBlockers(old, ctx(first, second)), stops);
+  // Neither flag, but the finding did block: as in a decision from before 0.6.
+  for (const d of old.request.inherited!) {
+    delete d.blocking;
+    delete d.over_limit;
+  }
+  assert.deepEqual(openBlockers(old, ctx(first, second)), stops);
+  // The review, or the finding in it, cannot be found: unknown, so it still stops.
+  assert.equal(openBlockers(old, ctx(second)).length, 4);
+  assert.equal(openBlockers(old, ctx(fake("rv_first"), second)).length, 4);
+  assert.equal(openBlockers(old).length, 5);
+  // One false flag says nothing about the other: f1 was small, f3 blocked, f4 was over the limit.
+  for (const flags of [{ blocking: false }, { over_limit: false }, { blocking: false, over_limit: null }]) {
+    const one = (n: number) => fake("rv_one", { request: { rubric: "code", inherited: [{ ref: `rv_first/r1.f${n}`, status: "rejected", ...flags }] } as never });
+    assert.deepEqual([1, 3, 4].map((n) => openBlockers(one(n), ctx(first)).length), [0, 1, 1], JSON.stringify(flags));
+    assert.equal(openBlockers(one(1), ctx()).length, 1, JSON.stringify(flags));
+  }
 });
 
 test("history rules: a review before 0.6 in the pull request counts; close time and clean approval come from history", () => {
@@ -597,6 +635,8 @@ test("second follow-up: a re-review must include the commit the blocker was rais
     return gateReadable(copy, "rv_x");
   };
   assert.equal(without((r) => delete (r.rounds as { findings: Record<string, unknown>[] }[])[0].findings[0].blocking), false);
+  const overLimit = (value: unknown) => without((r) => ((r.rounds as { findings: Record<string, unknown>[] }[])[0].findings[0].over_limit = value));
+  assert.deepEqual([true, false, null, 0, ""].map(overLimit), [true, true, false, false, false]);
   assert.equal(without((r) => ((r.rounds as { snapshot: unknown }[])[0].snapshot = {})), false);
   assert.equal(without((r) => ((r.rounds as { reviewers: unknown[] }[])[0].reviewers = [{ status: "done" }])), false);
   const answer = { at: "2026-12-20T11:00:00Z", head: "a", pr: "1", repo: REMOTE, policy_hash: "0123456789abcdef", answer: "pass", facts: facts() };
