@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.2 (2026-12-29)
 
 - **Fixed: the merge gate stopped at small findings of an earlier review.** A finding that never blocked, was rejected or deferred, and was carried into a new review by `follows` counted as an open blocking finding, so the change went to a person. Carried decisions now always say whether the finding blocked or was over the limit. For decisions saved without that, the gate looks at the finding in its own review, and still counts it as blocking when it cannot be found.
 
